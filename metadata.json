@@ -1,0 +1,6 @@
+{
+  "name": "CYBER.MK",
+  "description": "Chaîne de diffusion en direct noir et blanc et studio d'enregistrement vidéo continu avec sélection d'applications autorisées et bouclier de confidentialité.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
