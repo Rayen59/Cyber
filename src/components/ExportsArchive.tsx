@@ -10,9 +10,16 @@ interface ExportsArchiveProps {
 }
 
 const GRADE_LABELS: Record<ExportedVideo['grade'], string> = {
-  'bw-contrast': 'Noir & Blanc CYBER.MK',
+  'cyber-noir': 'Cyber Noir & Blanc',
+  'cyber-hud': 'Cadre Cyber HUD',
   'retro-crt': 'Télévision Rétro',
   original: 'Couleurs Originales',
+};
+
+const VOICE_LABELS: Record<ExportedVideo['voiceMode'], string> = {
+  original: 'Son vidéo',
+  muted: 'Sans aucune voix',
+  voiceover: 'Voix ajoutée',
 };
 
 function formatBytes(bytes: number): string {
@@ -47,7 +54,7 @@ export const ExportsArchive: React.FC<ExportsArchiveProps> = ({
       <div className="flex flex-col gap-4 border-b border-white/15 pb-5 sm:flex-row sm:items-end sm:justify-between">
         <div>
           <p className="font-mono text-xs font-bold text-neutral-400">
-            Étape 03 · Lecture &amp; Téléchargement vidéo transformée
+            Étape 03 · Lecture 16:9 &amp; Téléchargement vidéo
           </p>
           <h1
             id="exports-heading"
@@ -67,13 +74,13 @@ export const ExportsArchive: React.FC<ExportsArchiveProps> = ({
       </div>
 
       {exportsList.length === 0 ? (
-        <div className="flex flex-col items-center justify-center border border-white/20 bg-[#0A0A0A] px-6 py-16 text-center">
+        <div className="flex flex-col items-center justify-center border border-white/20 bg-[#080808] px-6 py-16 text-center">
           <Film className="h-10 w-10 text-neutral-500" aria-hidden="true" />
           <h2 className="mt-4 font-display text-xl font-black text-white">
             Aucune vidéo transformée pour l&apos;instant
           </h2>
           <p className="mt-2 max-w-md text-sm font-bold text-neutral-400">
-            Importez une vidéo de votre galerie dans le Studio TV puis cliquez sur « Transformer &amp; Créer la vidéo » pour obtenir votre fichier prêt à télécharger.
+            Importez une vidéo de votre galerie dans le Studio TV puis cliquez sur « Transformer &amp; Exporter » pour obtenir votre vidéo 16:9 avec l&apos;intro masque hacker.
           </p>
           <button
             type="button"
@@ -101,18 +108,22 @@ export const ExportsArchive: React.FC<ExportsArchiveProps> = ({
                 controls
                 playsInline
                 preload="auto"
-                className="max-h-[65vh] w-full bg-black object-contain"
+                className="aspect-video w-full bg-black object-contain"
               />
 
               <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-white/15 pt-4">
                 <div className="font-mono text-xs font-bold text-neutral-400">
                   <span>{GRADE_LABELS[activeClip.grade]}</span>
                   <span aria-hidden="true"> · </span>
+                  <span>{VOICE_LABELS[activeClip.voiceMode]}</span>
+                  <span aria-hidden="true"> · </span>
+                  <span>
+                    {activeClip.hasCinematicIntro ? 'Avec Intro Masque Hacker' : 'Sans intro'}
+                  </span>
+                  <span aria-hidden="true"> · </span>
                   <span className="tabular-nums">
                     {activeClip.shieldSegmentsCount} passage(s) masqué(s)
                   </span>
-                  <span aria-hidden="true"> · </span>
-                  <span>Format {activeClip.extension.toUpperCase()}</span>
                 </div>
 
                 <button
@@ -163,7 +174,7 @@ export const ExportsArchive: React.FC<ExportsArchiveProps> = ({
                       </span>
                     </button>
 
-                    <div className="flex items-center shrink-0">
+                    <div className="flex shrink-0 items-center">
                       <button
                         type="button"
                         onClick={() => handleDownload(clip)}
