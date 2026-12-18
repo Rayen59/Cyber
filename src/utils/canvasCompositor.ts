@@ -1,19 +1,21 @@
-import { ShieldStyle } from '../types/broadcast';
+import { ShieldStyle, VideoGradeMode } from '../types/broadcast';
 
 export interface CompositorFrameOptions {
   ctx: CanvasRenderingContext2D;
   width: number;
   height: number;
   video: HTMLVideoElement | null;
-  isLive: boolean;
-  isRecording: boolean;
+  hasVideo: boolean;
+  videoGrade: VideoGradeMode;
+  isExporting: boolean;
   isShieldActive: boolean;
   shieldReason: string;
   shieldStyle: ShieldStyle;
   shieldHeadline: string;
   shieldSubline: string;
   showRecCorner: boolean;
-  elapsedSeconds: number;
+  bottomTickerText: string;
+  currentTimeSeconds: number;
   tickMs: number;
   transitionAlpha: number;
 }
@@ -23,7 +25,10 @@ export function formatTimecode(totalSeconds: number): string {
   const hrs = Math.floor(safe / 3600);
   const mins = Math.floor((safe % 3600) / 60);
   const secs = safe % 60;
-  return [hrs, mins, secs].map((v) => String(v).padStart(2, '0')).join(':');
+  if (hrs > 0) {
+    return [hrs, mins, secs].map((v) => String(v).padStart(2, '0')).join(':');
+  }
+  return [mins, secs].map((v) => String(v).padStart(2, '0')).join(':');
 }
 
 /**
@@ -32,65 +37,66 @@ export function formatTimecode(totalSeconds: number): string {
  */
 function drawChannelCornerLogo(ctx: CanvasRenderingContext2D, width: number, height: number) {
   const minDim = Math.min(width, height);
-  const padX = Math.max(16, Math.round(width * 0.024));
+  const padX = Math.max(16, Math.round(width * 0.025));
   const padY = Math.max(14, Math.round(height * 0.026));
-  const fontSize = Math.max(16, Math.min(34, Math.round(minDim * 0.034)));
+  const fontSize = Math.max(16, Math.min(34, Math.round(minDim * 0.036)));
 
   ctx.save();
   ctx.font = `900 ${fontSize}px "Archivo", sans-serif`;
   ctx.textBaseline = 'top';
   ctx.textAlign = 'left';
 
-  // Crisp shadow strictly behind the white letters for 100% legibility on light or dark apps
-  ctx.shadowColor = 'rgba(0, 0, 0, 0.92)';
-  ctx.shadowBlur = Math.max(4, Math.round(fontSize * 0.25));
+  ctx.shadowColor = 'rgba(0, 0, 0, 0.94)';
+  ctx.shadowBlur = Math.max(5, Math.round(fontSize * 0.28));
   ctx.shadowOffsetX = 0;
   ctx.shadowOffsetY = 1;
 
   ctx.fillStyle = '#FFFFFF';
   ctx.fillText('CYBER.MK', padX, padY);
 
-  // Thin crisp underline accent strictly hugging the wordmark
   const metrics = ctx.measureText('CYBER.MK');
   ctx.shadowBlur = 0;
-  ctx.fillStyle = 'rgba(255, 255, 255, 0.85)';
-  ctx.fillRect(padX, padY + fontSize + 3, Math.round(metrics.width * 0.42), Math.max(2, Math.round(fontSize * 0.1)));
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.9)';
+  ctx.fillRect(
+    padX,
+    padY + fontSize + 3,
+    Math.round(metrics.width * 0.44),
+    Math.max(2, Math.round(fontSize * 0.1))
+  );
   ctx.restore();
 }
 
 /**
- * Draws minimal top-right REC timecode indicator strictly in the corner when enabled.
+ * Draws minimal top-right timecode indicator strictly in the corner when enabled.
  */
 function drawRecCorner(
   ctx: CanvasRenderingContext2D,
   width: number,
   height: number,
-  elapsedSeconds: number,
-  isRecording: boolean,
+  currentTimeSeconds: number,
+  isExporting: boolean,
   tickMs: number
 ) {
   const minDim = Math.min(width, height);
-  const padX = Math.max(16, Math.round(width * 0.024));
+  const padX = Math.max(16, Math.round(width * 0.025));
   const padY = Math.max(14, Math.round(height * 0.026));
-  const fontSize = Math.max(12, Math.min(20, Math.round(minDim * 0.02)));
+  const fontSize = Math.max(12, Math.min(20, Math.round(minDim * 0.021)));
 
   ctx.save();
   ctx.font = `700 ${fontSize}px "Space Mono", monospace`;
   ctx.textBaseline = 'top';
   ctx.textAlign = 'right';
 
-  const label = isRecording
-    ? `REC ${formatTimecode(elapsedSeconds)}`
-    : `LIVE ${formatTimecode(elapsedSeconds)}`;
+  const label = `REC ${formatTimecode(currentTimeSeconds)}`;
 
   ctx.shadowColor = 'rgba(0, 0, 0, 0.92)';
   ctx.shadowBlur = 6;
   ctx.fillStyle = '#FFFFFF';
   ctx.fillText(label, width - padX, padY);
 
-  if (isRecording && Math.floor(tickMs / 650) % 2 === 0) {
+  if (!isExporting || Math.floor(tickMs / 550) % 2 === 0) {
     const textWidth = ctx.measureText(label).width;
-    const squareSize = Math.max(6, Math.round(fontSize * 0.45));
+    const squareSize = Math.max(6, Math.round(fontSize * 0.46));
     ctx.fillRect(
       width - padX - textWidth - squareSize - 8,
       padY + Math.round((fontSize - squareSize) / 2),
@@ -98,6 +104,58 @@ function drawRecCorner(
       squareSize
     );
   }
+  ctx.restore();
+}
+
+/**
+ * Draws optional slim bottom-edge ticker strictly at the bottom border without covering video content.
+ */
+function drawBottomEdgeTicker(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  text: string
+) {
+  const trimmed = text.trim();
+  if (!trimmed) return;
+  const minDim = Math.min(width, height);
+  const barH = Math.max(26, Math.min(38, Math.round(minDim * 0.05)));
+  const fontSize = Math.max(11, Math.min(16, Math.round(barH * 0.44)));
+
+  ctx.save();
+  ctx.fillStyle = 'rgba(5, 5, 5, 0.86)';
+  ctx.fillRect(0, height - barH, width, barH);
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.3)';
+  ctx.fillRect(0, height - barH, width, 1);
+
+  ctx.font = `700 ${fontSize}px "Space Mono", monospace`;
+  ctx.fillStyle = '#FFFFFF';
+  ctx.textBaseline = 'middle';
+  ctx.textAlign = 'left';
+  ctx.fillText(trimmed.toUpperCase(), Math.max(14, width * 0.025), height - barH / 2, width * 0.94);
+  ctx.restore();
+}
+
+/**
+ * Draws subtle TV corner frame brackets strictly on the outer perimeter (0% center coverage).
+ */
+function drawOuterTvBrackets(ctx: CanvasRenderingContext2D, width: number, height: number) {
+  const minDim = Math.min(width, height);
+  const pad = Math.max(10, Math.round(minDim * 0.016));
+  const len = Math.max(14, Math.round(minDim * 0.028));
+
+  ctx.save();
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.45)';
+  ctx.lineWidth = 2;
+  // Bottom-left and bottom-right outer edge markers only (top corners hold logo & REC)
+  ctx.beginPath();
+  ctx.moveTo(pad, height - pad - len);
+  ctx.lineTo(pad, height - pad);
+  ctx.lineTo(pad + len, height - pad);
+  ctx.moveTo(width - pad - len, height - pad);
+  ctx.lineTo(width - pad, height - pad);
+  ctx.lineTo(width - pad, height - pad - len);
+  ctx.stroke();
   ctx.restore();
 }
 
@@ -112,7 +170,6 @@ function drawCyberCrestEmblem(
   ctx.save();
   ctx.translate(cx, cy);
 
-  // Outer dashed calibration ring
   ctx.save();
   ctx.rotate(angle);
   ctx.strokeStyle = 'rgba(255, 255, 255, 0.45)';
@@ -123,7 +180,6 @@ function drawCyberCrestEmblem(
   ctx.stroke();
   ctx.restore();
 
-  // Counter-rotating inner precision ring
   ctx.save();
   ctx.rotate(-angle * 1.3);
   ctx.strokeStyle = 'rgba(255, 255, 255, 0.85)';
@@ -134,7 +190,6 @@ function drawCyberCrestEmblem(
   ctx.stroke();
   ctx.restore();
 
-  // Hexagonal cyber shield frame
   ctx.strokeStyle = '#FFFFFF';
   ctx.lineWidth = Math.max(2.5, radius * 0.045);
   ctx.beginPath();
@@ -151,7 +206,6 @@ function drawCyberCrestEmblem(
   ctx.fill();
   ctx.stroke();
 
-  // Inner sharp geometric cyber eye / lock aperture
   const eyeW = hexR * 0.62;
   const eyeH = hexR * 0.34;
   ctx.strokeStyle = '#FFFFFF';
@@ -163,7 +217,6 @@ function drawCyberCrestEmblem(
   ctx.closePath();
   ctx.stroke();
 
-  // Central slash / encrypted core
   ctx.fillStyle = '#FFFFFF';
   ctx.beginPath();
   ctx.arc(0, 0, hexR * 0.14, 0, Math.PI * 2);
@@ -186,7 +239,6 @@ function drawRetroTestcardBackground(
   tickMs: number
 ) {
   ctx.save();
-  // Precision retro grid
   const step = Math.max(36, Math.round(Math.min(width, height) / 14));
   ctx.strokeStyle = 'rgba(255, 255, 255, 0.08)';
   ctx.lineWidth = 1;
@@ -203,7 +255,6 @@ function drawRetroTestcardBackground(
     ctx.stroke();
   }
 
-  // Concentric broadcast calibration circles
   const cx = width / 2;
   const cy = height / 2;
   const maxR = Math.min(width, height) * 0.44;
@@ -215,13 +266,12 @@ function drawRetroTestcardBackground(
     ctx.stroke();
   }
 
-  // Classic grayscale calibration strip along bottom margin
   const barCount = 8;
   const stripW = Math.min(width * 0.55, 420);
   const barW = stripW / barCount;
   const barH = 12;
   const startX = (width - stripW) / 2;
-  const barY = height - 48;
+  const barY = height - 56;
   for (let i = 0; i < barCount; i++) {
     const shade = Math.round((i / (barCount - 1)) * 255);
     ctx.fillStyle = `rgb(${shade},${shade},${shade})`;
@@ -230,7 +280,6 @@ function drawRetroTestcardBackground(
   ctx.strokeStyle = 'rgba(255,255,255,0.4)';
   ctx.strokeRect(startX, barY, stripW, barH);
 
-  // Moving horizontal sync sweep
   const scanY = ((tickMs / 18) % (height + 120)) - 60;
   const grad = ctx.createLinearGradient(0, scanY - 35, 0, scanY + 35);
   grad.addColorStop(0, 'rgba(255, 255, 255, 0)');
@@ -258,7 +307,6 @@ function drawCryptColumns(
 
   for (let c = 0; c < colCount; c++) {
     const x = ((c + 0.5) * width) / colCount;
-    // Leave central zone clear for ultra-legible shield headline
     if (x > width * 0.2 && x < width * 0.8) continue;
     for (let r = 0; r < rows; r++) {
       const idx = (c * 13 + r * 7 + stepPhase) % chars.length;
@@ -278,7 +326,7 @@ function drawOscilloscopeBar(
   ctx.save();
   const waveW = Math.min(width * 0.52, 460);
   const startX = (width - waveW) / 2;
-  const baseY = height * 0.82;
+  const baseY = height * 0.8;
   const amp = Math.max(8, Math.min(20, height * 0.018));
 
   ctx.strokeStyle = 'rgba(255, 255, 255, 0.8)';
@@ -307,11 +355,9 @@ function drawHackingShieldScreen(
   const { width, height, shieldStyle, shieldHeadline, shieldSubline, shieldReason, tickMs } = options;
   const minDim = Math.min(width, height);
 
-  // Pure obsidian black studio background
   ctx.fillStyle = '#040404';
   ctx.fillRect(0, 0, width, height);
 
-  // Subtle retro CRT horizontal scanlines ONLY on the shield screen (never over live apps)
   ctx.save();
   ctx.fillStyle = 'rgba(255, 255, 255, 0.025)';
   for (let y = 0; y < height; y += 4) {
@@ -328,54 +374,36 @@ function drawHackingShieldScreen(
     drawCryptColumns(ctx, width, height, tickMs);
   }
 
-  // Outer broadcast corner brackets
-  ctx.save();
-  const bracketPad = Math.max(18, Math.round(minDim * 0.032));
-  const bracketLen = Math.max(20, Math.round(minDim * 0.045));
-  ctx.strokeStyle = 'rgba(255, 255, 255, 0.6)';
-  ctx.lineWidth = 2;
+  drawOuterTvBrackets(ctx, width, height);
 
-  // Bottom-left & bottom-right brackets (top-left reserved for CYBER.MK)
-  ctx.beginPath();
-  ctx.moveTo(bracketPad, height - bracketPad - bracketLen);
-  ctx.lineTo(bracketPad, height - bracketPad);
-  ctx.lineTo(bracketPad + bracketLen, height - bracketPad);
-  ctx.moveTo(width - bracketPad - bracketLen, height - bracketPad);
-  ctx.lineTo(width - bracketPad, height - bracketPad);
-  ctx.lineTo(width - bracketPad, height - bracketPad - bracketLen);
-  ctx.stroke();
-  ctx.restore();
-
-  // Central geometric vector emblem
-  const emblemR = Math.max(46, Math.min(115, minDim * 0.13));
-  const emblemY = height * 0.36;
+  const emblemR = Math.max(44, Math.min(110, minDim * 0.125));
+  const emblemY = height * 0.35;
   drawCyberCrestEmblem(ctx, width / 2, emblemY, emblemR, tickMs);
 
-  // Bold architectural broadcast typography
   ctx.save();
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
 
-  const brandSize = Math.max(14, Math.min(22, Math.round(minDim * 0.024)));
+  const brandSize = Math.max(13, Math.min(20, Math.round(minDim * 0.023)));
   ctx.font = `700 ${brandSize}px "Space Mono", monospace`;
   ctx.fillStyle = 'rgba(255, 255, 255, 0.72)';
   ctx.fillText('CYBER.MK · BOUCLIER DE DIFFUSION', width / 2, emblemY + emblemR * 1.48);
 
-  const headSize = Math.max(22, Math.min(54, Math.round(width * 0.044)));
+  const headSize = Math.max(20, Math.min(52, Math.round(width * 0.044)));
   ctx.font = `900 ${headSize}px "Archivo", sans-serif`;
   ctx.fillStyle = '#FFFFFF';
   ctx.fillText(shieldHeadline.toUpperCase(), width / 2, emblemY + emblemR * 1.95, width * 0.86);
 
-  const subSize = Math.max(12, Math.min(20, Math.round(width * 0.019)));
+  const subSize = Math.max(11, Math.min(19, Math.round(width * 0.019)));
   ctx.font = `700 ${subSize}px "Space Mono", monospace`;
   ctx.fillStyle = 'rgba(255, 255, 255, 0.78)';
   ctx.fillText(shieldSubline, width / 2, emblemY + emblemR * 2.38, width * 0.84);
 
   if (shieldReason) {
-    const reasonSize = Math.max(11, Math.min(15, Math.round(width * 0.015)));
+    const reasonSize = Math.max(10, Math.min(14, Math.round(width * 0.014)));
     ctx.font = `400 ${reasonSize}px "Space Mono", monospace`;
-    ctx.fillStyle = 'rgba(255, 255, 255, 0.52)';
-    ctx.fillText(shieldReason, width / 2, emblemY + emblemR * 2.75, width * 0.8);
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.55)';
+    ctx.fillText(shieldReason, width / 2, emblemY + emblemR * 2.74, width * 0.8);
   }
   ctx.restore();
 
@@ -400,14 +428,14 @@ function drawStandbyScreen(ctx: CanvasRenderingContext2D, width: number, height:
 
   const subSize = Math.max(12, Math.min(18, Math.round(width * 0.018)));
   ctx.font = `700 ${subSize}px "Space Mono", monospace`;
-  ctx.fillStyle = 'rgba(255, 255, 255, 0.72)';
-  ctx.fillText('CHAÎNE EN VEILLE · PRÊT POUR PARTAGE D\'ÉCRAN', width / 2, height * 0.53, width * 0.85);
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.76)';
+  ctx.fillText('IMPORTEZ UNE VIDÉO DE VOTRE GALERIE', width / 2, height * 0.53, width * 0.85);
 
   const hintSize = Math.max(11, Math.min(14, Math.round(minDim * 0.019)));
   ctx.font = `400 ${hintSize}px "Space Mono", monospace`;
-  ctx.fillStyle = 'rgba(255, 255, 255, 0.45)';
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.48)';
   ctx.fillText(
-    'CHOISISSEZ VOS APPLICATIONS AUTORISÉES PUIS LANCEZ LE DIRECT',
+    'TRANSFORMATION NOIR & BLANC · BOUCLIER HACKING · EXPORT CONTINU',
     width / 2,
     height * 0.6,
     width * 0.85
@@ -423,16 +451,18 @@ export function renderBroadcastFrame(options: CompositorFrameOptions) {
     width,
     height,
     video,
-    isLive,
-    isRecording,
+    hasVideo,
+    videoGrade,
+    isExporting,
     isShieldActive,
     showRecCorner,
-    elapsedSeconds,
+    bottomTickerText,
+    currentTimeSeconds,
     tickMs,
     transitionAlpha,
   } = options;
 
-  if (!isLive) {
+  if (!hasVideo) {
     if (isShieldActive) {
       drawHackingShieldScreen(ctx, options);
     } else {
@@ -445,7 +475,6 @@ export function renderBroadcastFrame(options: CompositorFrameOptions) {
   if (isShieldActive) {
     drawHackingShieldScreen(ctx, options);
   } else if (video && video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0) {
-    // Draw live screen capture completely unobstructed across the full frame
     ctx.fillStyle = '#000000';
     ctx.fillRect(0, 0, width, height);
 
@@ -468,27 +497,43 @@ export function renderBroadcastFrame(options: CompositorFrameOptions) {
       }
     }
 
+    ctx.save();
+    if ('filter' in ctx) {
+      if (videoGrade === 'bw-contrast') {
+        ctx.filter = 'grayscale(100%) contrast(1.24) brightness(1.03)';
+      } else if (videoGrade === 'retro-crt') {
+        ctx.filter = 'grayscale(100%) contrast(1.38) brightness(0.96)';
+      } else {
+        ctx.filter = 'none';
+      }
+    }
     ctx.drawImage(video, drawX, drawY, drawW, drawH);
+    ctx.restore();
+
+    if (videoGrade === 'retro-crt') {
+      drawOuterTvBrackets(ctx, width, height);
+    }
   } else {
-    drawHackingShieldScreen(ctx, {
-      ...options,
-      shieldReason: 'INITIALISATION DU SIGNAL VIDÉO...',
-    });
+    ctx.fillStyle = '#050505';
+    ctx.fillRect(0, 0, width, height);
   }
 
-  // Brief retro broadcast horizontal sync flash on shield toggle transitions
   if (transitionAlpha > 0.01) {
     ctx.save();
     ctx.fillStyle = `rgba(255, 255, 255, ${Math.min(0.45, transitionAlpha * 0.45)})`;
-    const bandY = ((tickMs * 1.7) % height);
+    const bandY = (tickMs * 1.7) % height;
     ctx.fillRect(0, bandY, width, Math.max(8, height * 0.04));
     ctx.restore();
   }
 
-  // Always draw CYBER.MK strictly in top-left corner in crisp bold white
+  // Strictly corner-confined white bold CYBER.MK bug + optional REC & bottom-edge ticker
   drawChannelCornerLogo(ctx, width, height);
 
   if (showRecCorner) {
-    drawRecCorner(ctx, width, height, elapsedSeconds, isRecording, tickMs);
+    drawRecCorner(ctx, width, height, currentTimeSeconds, isExporting, tickMs);
+  }
+
+  if (bottomTickerText.trim().length > 0 && !isShieldActive) {
+    drawBottomEdgeTicker(ctx, width, height, bottomTickerText);
   }
 }

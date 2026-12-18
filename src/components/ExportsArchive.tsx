@@ -1,13 +1,19 @@
 import React, { useState } from 'react';
 import { Download, Film, Play, Trash2 } from 'lucide-react';
-import { RecordingClip } from '../types/broadcast';
+import { ExportedVideo } from '../types/broadcast';
 import { formatTimecode } from '../utils/canvasCompositor';
 
-interface RecordingsArchiveProps {
-  recordings: RecordingClip[];
-  onDeleteRecording: (id: string) => void;
-  onGoToMonitor: () => void;
+interface ExportsArchiveProps {
+  exportsList: ExportedVideo[];
+  onDeleteExport: (id: string) => void;
+  onGoToStudio: () => void;
 }
+
+const GRADE_LABELS: Record<ExportedVideo['grade'], string> = {
+  'bw-contrast': 'Noir & Blanc CYBER.MK',
+  'retro-crt': 'Télévision Rétro',
+  original: 'Couleurs Originales',
+};
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024 * 1024) {
@@ -16,18 +22,18 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} Mo`;
 }
 
-export const RecordingsArchive: React.FC<RecordingsArchiveProps> = ({
-  recordings,
-  onDeleteRecording,
-  onGoToMonitor,
+export const ExportsArchive: React.FC<ExportsArchiveProps> = ({
+  exportsList,
+  onDeleteExport,
+  onGoToStudio,
 }) => {
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const activeClip = recordings.find((r) => r.id === selectedId) ?? recordings[0] ?? null;
+  const activeClip = exportsList.find((r) => r.id === selectedId) ?? exportsList[0] ?? null;
 
-  const handleDownload = (clip: RecordingClip) => {
+  const handleDownload = (clip: ExportedVideo) => {
     const a = document.createElement('a');
     a.href = clip.blobUrl;
-    a.download = `cyber-mk-live-${new Date(clip.createdAt)
+    a.download = `cyber-mk-${new Date(clip.createdAt)
       .toISOString()
       .slice(0, 19)
       .replace(/[:T]/g, '-')}.${clip.extension}`;
@@ -37,49 +43,48 @@ export const RecordingsArchive: React.FC<RecordingsArchiveProps> = ({
   };
 
   return (
-    <section className="space-y-6" aria-labelledby="recordings-heading">
+    <section className="space-y-6" aria-labelledby="exports-heading">
       <div className="flex flex-col gap-4 border-b border-white/15 pb-5 sm:flex-row sm:items-end sm:justify-between">
         <div>
           <p className="font-mono text-xs font-bold text-neutral-400">
-            Étape 03 · Lecture &amp; Téléchargement vidéo continu
+            Étape 03 · Lecture &amp; Téléchargement vidéo transformée
           </p>
           <h1
-            id="recordings-heading"
+            id="exports-heading"
             className="mt-1 font-display text-2xl font-black tracking-tight text-white sm:text-3xl"
           >
-            Enregistrements CYBER.MK
+            Vidéos Finales CYBER.MK
           </h1>
         </div>
 
         <button
           type="button"
-          onClick={onGoToMonitor}
+          onClick={onGoToStudio}
           className="min-h-[44px] cursor-pointer self-start whitespace-nowrap border border-white/25 bg-black px-4 py-2 text-xs font-bold text-white transition-colors hover:border-white sm:self-auto"
         >
-          Retour au moniteur
+          Retour au Studio TV
         </button>
       </div>
 
-      {recordings.length === 0 ? (
+      {exportsList.length === 0 ? (
         <div className="flex flex-col items-center justify-center border border-white/20 bg-[#0A0A0A] px-6 py-16 text-center">
           <Film className="h-10 w-10 text-neutral-500" aria-hidden="true" />
           <h2 className="mt-4 font-display text-xl font-black text-white">
-            Aucune vidéo enregistrée pour l&apos;instant
+            Aucune vidéo transformée pour l&apos;instant
           </h2>
           <p className="mt-2 max-w-md text-sm font-bold text-neutral-400">
-            Lancez le partage d&apos;écran sur le moniteur CYBER.MK puis cliquez sur « Terminer &amp; Sauvegarder » pour télécharger votre vidéo continue.
+            Importez une vidéo de votre galerie dans le Studio TV puis cliquez sur « Transformer &amp; Créer la vidéo » pour obtenir votre fichier prêt à télécharger.
           </p>
           <button
             type="button"
-            onClick={onGoToMonitor}
+            onClick={onGoToStudio}
             className="mt-6 min-h-[44px] cursor-pointer bg-white px-5 py-2.5 font-display text-xs font-black uppercase tracking-wider text-black transition-colors hover:bg-neutral-200"
           >
-            Ouvrir le moniteur TV
+            Ouvrir le Studio TV
           </button>
         </div>
       ) : (
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-          {/* Active Video Player */}
           {activeClip && (
             <div className="tv-chassis border border-white/25 p-4 lg:col-span-8">
               <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-white/15 pb-2.5 font-mono text-xs font-bold text-neutral-300">
@@ -101,10 +106,10 @@ export const RecordingsArchive: React.FC<RecordingsArchiveProps> = ({
 
               <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-white/15 pt-4">
                 <div className="font-mono text-xs font-bold text-neutral-400">
-                  <span>{activeClip.authorizedAppsCount} apps autorisées</span>
+                  <span>{GRADE_LABELS[activeClip.grade]}</span>
                   <span aria-hidden="true"> · </span>
                   <span className="tabular-nums">
-                    {activeClip.shieldCount} activation(s) bouclier
+                    {activeClip.shieldSegmentsCount} passage(s) masqué(s)
                   </span>
                   <span aria-hidden="true"> · </span>
                   <span>Format {activeClip.extension.toUpperCase()}</span>
@@ -122,13 +127,12 @@ export const RecordingsArchive: React.FC<RecordingsArchiveProps> = ({
             </div>
           )}
 
-          {/* Recordings List */}
           <div className="space-y-3 lg:col-span-4">
             <h2 className="font-display text-base font-black text-white">
-              Historique de la session ({recordings.length})
+              Exports ({exportsList.length})
             </h2>
             <div className="space-y-2.5">
-              {recordings.map((clip) => {
+              {exportsList.map((clip) => {
                 const isSelected = activeClip?.id === clip.id;
                 return (
                   <div
@@ -174,7 +178,7 @@ export const RecordingsArchive: React.FC<RecordingsArchiveProps> = ({
                       </button>
                       <button
                         type="button"
-                        onClick={() => onDeleteRecording(clip.id)}
+                        onClick={() => onDeleteExport(clip.id)}
                         aria-label={`Supprimer ${clip.title}`}
                         className={`flex min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center border-l ${
                           isSelected

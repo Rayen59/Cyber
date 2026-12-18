@@ -1,22 +1,34 @@
 export type ShieldStyle = 'cyber-crest' | 'retro-testcard' | 'crypt-terminal';
 
-export interface AuthorizedApp {
+export type VideoGradeMode = 'bw-contrast' | 'retro-crt' | 'original';
+
+export interface ShieldSegment {
   id: string;
+  startSeconds: number;
+  endSeconds: number;
+  label: string;
+}
+
+export interface StudioConfig {
+  videoGrade: VideoGradeMode;
+  shieldStyle: ShieldStyle;
+  shieldHeadline: string;
+  shieldSubline: string;
+  showRecCorner: boolean;
+  bottomTickerText: string;
+  keepOriginalAudio: boolean;
+}
+
+export interface SourceVideoMeta {
   name: string;
-  category: 'social' | 'dev' | 'media' | 'system' | 'custom';
-  keywords: string[];
-  enabled: boolean;
+  objectUrl: string;
+  durationSeconds: number;
+  width: number;
+  height: number;
+  sizeBytes: number;
 }
 
-export interface GuardEvent {
-  id: string;
-  timestamp: number;
-  elapsedSeconds: number;
-  type: 'started' | 'shield_engaged' | 'shield_released' | 'stopped';
-  reason: string;
-}
-
-export interface RecordingClip {
+export interface ExportedVideo {
   id: string;
   title: string;
   blobUrl: string;
@@ -28,16 +40,6 @@ export interface RecordingClip {
   width: number;
   height: number;
   createdAt: number;
-  shieldCount: number;
-  authorizedAppsCount: number;
-}
-
-export interface BroadcastConfig {
-  shieldStyle: ShieldStyle;
-  shieldHeadline: string;
-  shieldSubline: string;
-  showRecCorner: boolean;
-  autoShieldOnTabLeave: boolean;
-  autoShieldOnWindowMismatch: boolean;
-  includeMicAudio: boolean;
+  shieldSegmentsCount: number;
+  grade: VideoGradeMode;
 }

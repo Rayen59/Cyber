@@ -1,108 +1,32 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { AppWindow, Check, Film, MonitorPlay, Tv, X } from 'lucide-react';
-import { AppSelectorPanel } from './components/AppSelectorPanel';
-import { BroadcastMonitor, CaptureMode } from './components/BroadcastMonitor';
-import { RecordingsArchive } from './components/RecordingsArchive';
+import { Film, Sliders, Upload } from 'lucide-react';
+import { ExportsArchive } from './components/ExportsArchive';
+import { GalleryUploadPanel } from './components/GalleryUploadPanel';
 import { ActiveSection, TopBar } from './components/TopBar';
+import { VideoStudioMonitor } from './components/VideoStudioMonitor';
 import {
-  AuthorizedApp,
-  BroadcastConfig,
-  GuardEvent,
-  RecordingClip,
+  ExportedVideo,
+  ShieldSegment,
+  SourceVideoMeta,
+  StudioConfig,
 } from './types/broadcast';
-import { renderBroadcastFrame } from './utils/canvasCompositor';
+import { formatTimecode, renderBroadcastFrame } from './utils/canvasCompositor';
 
-const DEFAULT_APPS: AuthorizedApp[] = [
-  {
-    id: 'whatsapp',
-    name: 'WhatsApp',
-    category: 'social',
-    keywords: ['whatsapp'],
-    enabled: true,
-  },
-  {
-    id: 'youtube',
-    name: 'YouTube',
-    category: 'media',
-    keywords: ['youtube'],
-    enabled: true,
-  },
-  {
-    id: 'instagram',
-    name: 'Instagram',
-    category: 'social',
-    keywords: ['instagram'],
-    enabled: false,
-  },
-  {
-    id: 'tiktok',
-    name: 'TikTok',
-    category: 'social',
-    keywords: ['tiktok'],
-    enabled: false,
-  },
-  {
-    id: 'terminal',
-    name: 'Terminal',
-    category: 'dev',
-    keywords: ['terminal', 'bash', 'zsh', 'powershell', 'cmd', 'console'],
-    enabled: true,
-  },
-  {
-    id: 'code',
-    name: 'Éditeur de Code',
-    category: 'dev',
-    keywords: ['vscode', 'visual studio', 'code', 'cursor', 'neovim'],
-    enabled: true,
-  },
-  {
-    id: 'notes',
-    name: 'Notes & Documents',
-    category: 'system',
-    keywords: ['notes', 'notion', 'docs', 'word', 'bloc-notes'],
-    enabled: false,
-  },
-  {
-    id: 'discord',
-    name: 'Discord',
-    category: 'social',
-    keywords: ['discord'],
-    enabled: false,
-  },
-  {
-    id: 'games',
-    name: 'Jeux & Streaming',
-    category: 'media',
-    keywords: ['game', 'jeu', 'twitch', 'kick'],
-    enabled: false,
-  },
-];
-
-const DEFAULT_CONFIG: BroadcastConfig = {
+const DEFAULT_CONFIG: StudioConfig = {
+  videoGrade: 'bw-contrast',
   shieldStyle: 'cyber-crest',
   shieldHeadline: 'ACCÈS NON AUTORISÉ MASQUÉ',
-  shieldSubline: 'SIGNAL PROTÉGÉ EN DIRECT · DIFFUSION CONTINUE',
+  shieldSubline: 'SIGNAL PROTÉGÉ EN DIRECT · CYBER.MK',
   showRecCorner: true,
-  autoShieldOnTabLeave: false,
-  autoShieldOnWindowMismatch: true,
-  includeMicAudio: false,
+  bottomTickerText: '',
+  keepOriginalAudio: true,
 };
 
-const STORAGE_APPS_KEY = 'cyber_mk_authorized_apps_v1';
-const STORAGE_CONFIG_KEY = 'cyber_mk_config_v1';
+const STORAGE_CONFIG_KEY = 'cyber_mk_gallery_studio_v1';
 
-const GENERIC_SCREEN_LABELS = [
-  'screen',
-  'entire screen',
-  'écran',
-  'ecran',
-  'display',
-  'monitor',
-  'window:',
-  'screen:',
-  'tab:',
-  'browser',
-];
+function alignDimension16(value: number, min = 480): number {
+  return Math.max(min, Math.round(value / 16) * 16);
+}
 
 function pickSupportedRecorderMime(hasAudio: boolean): { mimeType: string; extension: string } {
   if (typeof MediaRecorder === 'undefined') {
@@ -131,148 +55,107 @@ function pickSupportedRecorderMime(hasAudio: boolean): { mimeType: string; exten
   return { mimeType: '', extension: 'webm' };
 }
 
-function alignDimension16(value: number, min = 480): number {
-  return Math.max(min, Math.round(value / 16) * 16);
-}
-
-function waitForVideoMetadata(videoEl: HTMLVideoElement, timeoutMs = 1800): Promise<void> {
+function waitForVideoMetadata(videoEl: HTMLVideoElement, timeoutMs = 4000): Promise<void> {
   if (videoEl.readyState >= 1 && videoEl.videoWidth > 0 && videoEl.videoHeight > 0) {
     return Promise.resolve();
   }
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     let settled = false;
-    const finish = () => {
+    const onSuccess = () => {
       if (settled) return;
       settled = true;
-      videoEl.removeEventListener('loadedmetadata', finish);
-      videoEl.removeEventListener('loadeddata', finish);
+      cleanup();
       resolve();
     };
-    videoEl.addEventListener('loadedmetadata', finish);
-    videoEl.addEventListener('loadeddata', finish);
-    window.setTimeout(finish, timeoutMs);
+    const onError = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new Error('Impossible de lire les métadonnées vidéo.'));
+    };
+    const cleanup = () => {
+      videoEl.removeEventListener('loadedmetadata', onSuccess);
+      videoEl.removeEventListener('loadeddata', onSuccess);
+      videoEl.removeEventListener('error', onError);
+    };
+    videoEl.addEventListener('loadedmetadata', onSuccess);
+    videoEl.addEventListener('loadeddata', onSuccess);
+    videoEl.addEventListener('error', onError);
+    window.setTimeout(onSuccess, timeoutMs);
   });
 }
 
-function isGenericScreenLabel(label: string): boolean {
-  const lower = label.trim().toLowerCase();
-  if (!lower) return true;
-  if (/^(screen|window|display)[:\s-]*\d*/i.test(lower)) return true;
-  return GENERIC_SCREEN_LABELS.some((g) => lower === g || lower.startsWith(`${g} `));
+function seekVideoTo(videoEl: HTMLVideoElement, targetSec: number): Promise<void> {
+  return new Promise((resolve) => {
+    if (Math.abs(videoEl.currentTime - targetSec) < 0.04) {
+      resolve();
+      return;
+    }
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      videoEl.removeEventListener('seeked', finish);
+      resolve();
+    };
+    videoEl.addEventListener('seeked', finish);
+    videoEl.currentTime = targetSec;
+    window.setTimeout(finish, 800);
+  });
 }
 
 export default function App() {
-  const [activeSection, setActiveSection] = useState<ActiveSection>('monitor');
-
-  const [apps, setApps] = useState<AuthorizedApp[]>(() => {
-    try {
-      const saved = localStorage.getItem(STORAGE_APPS_KEY);
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
-      }
-    } catch {
-      // Ignore storage errors
-    }
-    return DEFAULT_APPS;
-  });
-
-  const [config, setConfig] = useState<BroadcastConfig>(() => {
+  const [activeSection, setActiveSection] = useState<ActiveSection>('import');
+  const [config, setConfig] = useState<StudioConfig>(() => {
     try {
       const saved = localStorage.getItem(STORAGE_CONFIG_KEY);
-      if (saved) {
-        return { ...DEFAULT_CONFIG, ...JSON.parse(saved) };
-      }
+      if (saved) return { ...DEFAULT_CONFIG, ...JSON.parse(saved) };
     } catch {
       // Ignore storage errors
     }
     return DEFAULT_CONFIG;
   });
 
-  const [isPreShareModalOpen, setIsPreShareModalOpen] = useState(false);
-  const [hasConfirmedAppsInSession, setHasConfirmedAppsInSession] = useState(false);
-
-  const [isLive, setIsLive] = useState(false);
-  const [captureMode, setCaptureMode] = useState<CaptureMode>('standby');
-  const [isRecording, setIsRecording] = useState(false);
-  const [isPaused, setIsPaused] = useState(false);
+  const [sourceMeta, setSourceMeta] = useState<SourceVideoMeta | null>(null);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [currentTime, setCurrentTime] = useState(0);
   const [manualShield, setManualShield] = useState(false);
-  const [autoShieldReason, setAutoShieldReason] = useState<string>('');
-  const [activeTrackLabel, setActiveTrackLabel] = useState<string>('');
-  const [resolution, setResolution] = useState<{ width: number; height: number }>({
-    width: 1280,
-    height: 720,
-  });
-  const [elapsedSeconds, setElapsedSeconds] = useState(0);
-  const [captureError, setCaptureError] = useState<string | null>(null);
-  const [guardEvents, setGuardEvents] = useState<GuardEvent[]>([]);
-  const [recordings, setRecordings] = useState<RecordingClip[]>([]);
+  const [pendingStartSeconds, setPendingStartSeconds] = useState<number | null>(null);
+  const [segments, setSegments] = useState<ShieldSegment[]>([]);
+  const [isExporting, setIsExporting] = useState(false);
+  const [exportProgress, setExportProgress] = useState(0);
+  const [studioError, setStudioError] = useState<string | null>(null);
+  const [exportsList, setExportsList] = useState<ExportedVideo[]>([]);
 
-  const supportsScreenShare =
-    typeof navigator !== 'undefined' &&
-    Boolean(navigator.mediaDevices && typeof navigator.mediaDevices.getDisplayMedia === 'function');
-
+  const quickUploadRef = useRef<HTMLInputElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const sourceVideoRef = useRef<HTMLVideoElement | null>(null);
-  const pipVideoRef = useRef<HTMLVideoElement | null>(null);
 
-  const displayStreamRef = useRef<MediaStream | null>(null);
-  const micStreamRef = useRef<MediaStream | null>(null);
-  const fileObjectUrlRef = useRef<string | null>(null);
-  const audioContextRef = useRef<AudioContext | null>(null);
-  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const mediaSourceRef = useRef<MediaElementAudioSourceNode | null>(null);
+  const speakerGainRef = useRef<GainNode | null>(null);
+  const exportDestRef = useRef<MediaStreamAudioDestinationNode | null>(null);
+  const recorderRef = useRef<MediaRecorder | null>(null);
   const recordedChunksRef = useRef<Blob[]>([]);
+  const exportCancelledRef = useRef(false);
 
-  const isLiveRef = useRef(isLive);
-  const isRecordingRef = useRef(isRecording);
-  const isPausedRef = useRef(isPaused);
-  const shieldActiveRef = useRef(false);
-  const shieldReasonRef = useRef('');
   const configRef = useRef(config);
-  const elapsedRef = useRef(elapsedSeconds);
+  const sourceMetaRef = useRef(sourceMeta);
+  const isExportingRef = useRef(isExporting);
+  const manualShieldRef = useRef(manualShield);
+  const segmentsRef = useRef(segments);
   const transitionAlphaRef = useRef(0);
-  const shieldCountRef = useRef(0);
-  const recordingMetaRef = useRef<{
-    width: number;
-    height: number;
-    mimeType: string;
-    extension: string;
-    appsCount: number;
-  }>({
-    width: 1280,
-    height: 720,
-    mimeType: 'video/webm',
-    extension: 'webm',
-    appsCount: 0,
-  });
+  const lastShieldStateRef = useRef(false);
 
-  const isShieldActive = manualShield || autoShieldReason.length > 0;
-  const activeShieldReason = manualShield
-    ? 'BOUCLIER MANUEL ACTIVÉ · CONTENU PRIVÉ MASQUÉ'
-    : autoShieldReason;
-
-  useEffect(() => {
-    isLiveRef.current = isLive;
-  }, [isLive]);
-
-  useEffect(() => {
-    isRecordingRef.current = isRecording;
-  }, [isRecording]);
-
-  useEffect(() => {
-    isPausedRef.current = isPaused;
-  }, [isPaused]);
-
-  useEffect(() => {
-    if (shieldActiveRef.current !== isShieldActive) {
-      transitionAlphaRef.current = 1;
-      if (isLiveRef.current && isShieldActive) {
-        shieldCountRef.current += 1;
-      }
-    }
-    shieldActiveRef.current = isShieldActive;
-    shieldReasonRef.current = activeShieldReason;
-  }, [isShieldActive, activeShieldReason]);
+  const activeSegment = segments.find(
+    (s) => currentTime >= s.startSeconds && currentTime <= s.endSeconds
+  );
+  const isShieldActive = manualShield || Boolean(activeSegment);
+  const shieldReason = manualShield
+    ? 'BOUCLIER ACTIF EN APERÇU'
+    : activeSegment
+      ? `PASSAGE MASQUÉ : ${activeSegment.label.toUpperCase()}`
+      : '';
 
   useEffect(() => {
     configRef.current = config;
@@ -284,49 +167,56 @@ export default function App() {
   }, [config]);
 
   useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_APPS_KEY, JSON.stringify(apps));
-    } catch {
-      // Ignore storage errors
+    sourceMetaRef.current = sourceMeta;
+  }, [sourceMeta]);
+
+  useEffect(() => {
+    isExportingRef.current = isExporting;
+  }, [isExporting]);
+
+  useEffect(() => {
+    manualShieldRef.current = manualShield;
+  }, [manualShield]);
+
+  useEffect(() => {
+    segmentsRef.current = segments;
+  }, [segments]);
+
+  const ensureAudioGraph = useCallback(async () => {
+    const videoEl = sourceVideoRef.current;
+    if (!videoEl) return null;
+
+    if (!audioCtxRef.current) {
+      const Ctx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      if (!Ctx) return null;
+      const ctx = new Ctx();
+      const source = ctx.createMediaElementSource(videoEl);
+      const speakerGain = ctx.createGain();
+      const exportDest = ctx.createMediaStreamDestination();
+
+      source.connect(speakerGain);
+      speakerGain.connect(ctx.destination);
+      source.connect(exportDest);
+
+      audioCtxRef.current = ctx;
+      mediaSourceRef.current = source;
+      speakerGainRef.current = speakerGain;
+      exportDestRef.current = exportDest;
     }
-  }, [apps]);
 
-  useEffect(() => {
-    elapsedRef.current = elapsedSeconds;
-  }, [elapsedSeconds]);
+    if (audioCtxRef.current.state === 'suspended') {
+      await audioCtxRef.current.resume().catch(() => {});
+    }
+    return exportDestRef.current;
+  }, []);
 
-  const appendGuardEvent = useCallback(
-    (type: GuardEvent['type'], reason: string) => {
-      setGuardEvents((prev) => [
-        {
-          id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-          timestamp: Date.now(),
-          elapsedSeconds: elapsedRef.current,
-          type,
-          reason,
-        },
-        ...prev,
-      ]);
-    },
-    []
-  );
-
-  // Elapsed continuous recording timer
-  useEffect(() => {
-    if (!isLive || isPaused) return;
-    const timer = window.setInterval(() => {
-      setElapsedSeconds((prev) => prev + 1);
-    }, 1000);
-    return () => window.clearInterval(timer);
-  }, [isLive, isPaused]);
-
-  // Continuous 30fps compositor loop — never resizes canvas mid-recording
+  // Continuous 30fps compositor loop for preview + export
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    if (!isLiveRef.current && (canvas.width !== resolution.width || canvas.height !== resolution.height)) {
-      canvas.width = resolution.width;
-      canvas.height = resolution.height;
+    if (!sourceMetaRef.current) {
+      canvas.width = 1280;
+      canvas.height = 720;
     }
     const ctx = canvas.getContext('2d', { alpha: false });
     if (!ctx) return;
@@ -336,28 +226,53 @@ export default function App() {
 
     const drawTick = () => {
       const now = performance.now();
+      const videoEl = sourceVideoRef.current;
+      const meta = sourceMetaRef.current;
+      const cfg = configRef.current;
+      const t = videoEl ? videoEl.currentTime : 0;
+
+      const seg = segmentsRef.current.find((s) => t >= s.startSeconds && t <= s.endSeconds);
+      const shieldNow = manualShieldRef.current || Boolean(seg);
+      if (lastShieldStateRef.current !== shieldNow) {
+        transitionAlphaRef.current = 1;
+        lastShieldStateRef.current = shieldNow;
+      }
       if (transitionAlphaRef.current > 0) {
         transitionAlphaRef.current = Math.max(0, transitionAlphaRef.current - 0.08);
       }
 
-      const cfg = configRef.current;
+      const reason = manualShieldRef.current
+        ? 'BOUCLIER ACTIF EN APERÇU'
+        : seg
+          ? `PASSAGE MASQUÉ : ${seg.label.toUpperCase()}`
+          : '';
+
       renderBroadcastFrame({
         ctx,
         width: canvas.width,
         height: canvas.height,
-        video: sourceVideoRef.current,
-        isLive: isLiveRef.current,
-        isRecording: isRecordingRef.current && !isPausedRef.current,
-        isShieldActive: shieldActiveRef.current,
-        shieldReason: shieldReasonRef.current,
+        video: videoEl,
+        hasVideo: Boolean(meta),
+        videoGrade: cfg.videoGrade,
+        isExporting: isExportingRef.current,
+        isShieldActive: shieldNow,
+        shieldReason: reason,
         shieldStyle: cfg.shieldStyle,
         shieldHeadline: cfg.shieldHeadline,
         shieldSubline: cfg.shieldSubline,
         showRecCorner: cfg.showRecCorner,
-        elapsedSeconds: elapsedRef.current,
+        bottomTickerText: cfg.bottomTickerText,
+        currentTimeSeconds: t,
         tickMs: now,
         transitionAlpha: transitionAlphaRef.current,
       });
+
+      if (videoEl && meta) {
+        setCurrentTime(videoEl.currentTime);
+        if (isExportingRef.current && meta.durationSeconds > 0) {
+          setExportProgress((videoEl.currentTime / meta.durationSeconds) * 100);
+        }
+      }
       lastDraw = now;
     };
 
@@ -368,7 +283,6 @@ export default function App() {
       rafId = window.requestAnimationFrame(rafLoop);
     };
 
-    // Background heartbeat ensures continuous video stream even when user switches apps on phone
     const bgInterval = window.setInterval(() => {
       if (document.hidden || performance.now() - lastDraw > 45) {
         drawTick();
@@ -381,245 +295,196 @@ export default function App() {
       window.cancelAnimationFrame(rafId);
       window.clearInterval(bgInterval);
     };
-  }, [resolution]);
+  }, []);
 
-  // Auto-Shield: Tab / App Focus Leave Detection
-  useEffect(() => {
-    if (!isLive || !config.autoShieldOnTabLeave) {
-      setAutoShieldReason((prev) =>
-        prev.includes('ONGLET') ? '' : prev
-      );
-      return;
+  const handleSelectFile = useCallback(async (file: File) => {
+    setStudioError(null);
+    const videoEl = sourceVideoRef.current;
+    const canvas = canvasRef.current;
+    if (!videoEl || !canvas) return;
+
+    if (sourceMetaRef.current?.objectUrl) {
+      URL.revokeObjectURL(sourceMetaRef.current.objectUrl);
     }
 
-    const handleVisibility = () => {
-      if (document.hidden) {
-        setAutoShieldReason('CHANGEMENT D\'ONGLET DÉTECTÉ · ÉCRAN MASQUÉ');
-        appendGuardEvent('shield_engaged', 'Bouclier auto : sortie du panneau');
-      } else {
-        setAutoShieldReason('');
-        appendGuardEvent('shield_released', 'Reprise : retour au panneau');
-      }
-    };
+    const objectUrl = URL.createObjectURL(file);
+    videoEl.pause();
+    videoEl.src = objectUrl;
+    videoEl.muted = false;
+    videoEl.load();
 
-    document.addEventListener('visibilitychange', handleVisibility);
-    return () => document.removeEventListener('visibilitychange', handleVisibility);
-  }, [isLive, config.autoShieldOnTabLeave, appendGuardEvent]);
-
-  // Auto-Shield: Check captured track label against authorized app list
-  useEffect(() => {
-    if (!isLive || captureMode !== 'screen' || !config.autoShieldOnWindowMismatch) {
-      setAutoShieldReason((prev) =>
-        prev.includes('NON AUTORISÉ') ? '' : prev
-      );
-      return;
-    }
-
-    const checkTrackLabel = () => {
-      const videoTrack = displayStreamRef.current?.getVideoTracks()[0];
-      if (!videoTrack) return;
-      const label = videoTrack.label || '';
-      setActiveTrackLabel(label);
-
-      if (isGenericScreenLabel(label)) {
-        setAutoShieldReason((prev) => (prev.includes('NON AUTORISÉ') ? '' : prev));
-        return;
-      }
-
-      const enabledApps = apps.filter((a) => a.enabled);
-      if (enabledApps.length === 0) {
-        setAutoShieldReason('AUCUNE APPLICATION AUTORISÉE · ÉCRAN PROTÉGÉ');
-        return;
-      }
-
-      const lowerLabel = label.toLowerCase();
-      const isAllowed = enabledApps.some(
-        (app) =>
-          lowerLabel.includes(app.name.toLowerCase()) ||
-          app.keywords.some((kw) => kw && lowerLabel.includes(kw.toLowerCase()))
-      );
-
-      if (!isAllowed) {
-        setAutoShieldReason(`SITE OU APP NON AUTORISÉ : ${label.toUpperCase()}`);
-      } else {
-        setAutoShieldReason((prev) => (prev.includes('NON AUTORISÉ') ? '' : prev));
-      }
-    };
-
-    checkTrackLabel();
-    const interval = window.setInterval(checkTrackLabel, 700);
-    return () => window.clearInterval(interval);
-  }, [isLive, captureMode, config.autoShieldOnWindowMismatch, apps]);
-
-  // Keyboard shortcut: Spacebar to toggle Privacy Shield while on Monitor
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement | null;
-      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return;
-      if (e.code === 'Space' && isLive) {
-        e.preventDefault();
-        setManualShield((prev) => {
-          const next = !prev;
-          appendGuardEvent(
-            next ? 'shield_engaged' : 'shield_released',
-            next ? 'Bouclier activé (clavier)' : 'Bouclier désactivé (clavier)'
-          );
-          return next;
-        });
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isLive, appendGuardEvent]);
-
-  const stopBroadcast = useCallback(() => {
-    const recorder = mediaRecorderRef.current;
-    if (recorder && recorder.state !== 'inactive') {
-      try {
-        recorder.requestData();
-      } catch {
-        // Ignore if unsupported
-      }
-      recorder.stop();
-    } else {
-      setIsRecording(false);
-    }
-
-    if (displayStreamRef.current) {
-      displayStreamRef.current.getTracks().forEach((t) => t.stop());
-      displayStreamRef.current = null;
-    }
-    if (micStreamRef.current) {
-      micStreamRef.current.getTracks().forEach((t) => t.stop());
-      micStreamRef.current = null;
-    }
-    if (audioContextRef.current) {
-      audioContextRef.current.close().catch(() => {});
-      audioContextRef.current = null;
-    }
-    if (sourceVideoRef.current) {
-      sourceVideoRef.current.pause();
-      sourceVideoRef.current.srcObject = null;
-      sourceVideoRef.current.removeAttribute('src');
-      sourceVideoRef.current.load();
-    }
-    if (fileObjectUrlRef.current) {
-      URL.revokeObjectURL(fileObjectUrlRef.current);
-      fileObjectUrlRef.current = null;
-    }
-    if (document.pictureInPictureElement) {
-      document.exitPictureInPicture().catch(() => {});
-    }
-
-    setIsLive(false);
-    setCaptureMode('standby');
-    setIsPaused(false);
-    setManualShield(false);
-    setAutoShieldReason('');
-    setActiveTrackLabel('');
-    appendGuardEvent('stopped', 'Fin de la diffusion & sauvegarde vidéo');
-  }, [appendGuardEvent]);
-
-  const beginRecordingPipeline = useCallback(
-    async (
-      mode: CaptureMode,
-      label: string,
-      primaryStream: MediaStream | null
-    ) => {
-      const videoEl = sourceVideoRef.current;
-      const canvas = canvasRef.current;
-      if (!videoEl || !canvas) {
-        throw new Error('Moniteur vidéo introuvable.');
-      }
-
+    try {
       await waitForVideoMetadata(videoEl);
-
-      const trackSettings = primaryStream?.getVideoTracks()[0]?.getSettings();
-      const rawW = videoEl.videoWidth || trackSettings?.width || 1280;
-      const rawH = videoEl.videoHeight || trackSettings?.height || 720;
-
+      const rawW = videoEl.videoWidth || 1280;
+      const rawH = videoEl.videoHeight || 720;
       const scale = Math.min(1, 1280 / Math.max(rawW, rawH));
       const targetW = alignDimension16(rawW * scale);
       const targetH = alignDimension16(rawH * scale);
 
-      // Set canvas size BEFORE captureStream so MediaRecorder never sees a mid-stream resize
       canvas.width = targetW;
       canvas.height = targetH;
-      setResolution({ width: targetW, height: targetH });
 
-      // Optional Microphone Audio Capture & Mixing
-      let micStream: MediaStream | null = null;
-      if (configRef.current.includeMicAudio && navigator.mediaDevices?.getUserMedia) {
-        try {
-          micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
-          micStreamRef.current = micStream;
-        } catch {
-          micStream = null;
-        }
-      }
+      const durationSeconds = Number.isFinite(videoEl.duration) ? videoEl.duration : 0;
 
-      const canvasStream = canvas.captureStream(30);
-      const hasPrimaryAudio = (primaryStream?.getAudioTracks().length ?? 0) > 0;
-      const hasMicAudio = (micStream?.getAudioTracks().length ?? 0) > 0;
-      const hasAudio = hasPrimaryAudio || hasMicAudio;
+      // Draw frame 0 immediately
+      await seekVideoTo(videoEl, Math.min(0.05, durationSeconds * 0.1));
 
-      if (hasAudio) {
-        try {
-          const audioCtx = new AudioContext();
-          await audioCtx.resume().catch(() => {});
-          const destination = audioCtx.createMediaStreamDestination();
-
-          if (hasPrimaryAudio && primaryStream) {
-            const sysSource = audioCtx.createMediaStreamSource(
-              new MediaStream(primaryStream.getAudioTracks())
-            );
-            sysSource.connect(destination);
-          }
-          if (hasMicAudio && micStream) {
-            const micSource = audioCtx.createMediaStreamSource(micStream);
-            micSource.connect(destination);
-          }
-
-          destination.stream.getAudioTracks().forEach((track) => {
-            canvasStream.addTrack(track);
-          });
-          audioContextRef.current = audioCtx;
-        } catch {
-          // Continue video-only if audio mixing is blocked
-        }
-      }
-
-      const { mimeType, extension } = pickSupportedRecorderMime(
-        canvasStream.getAudioTracks().length > 0
-      );
-      recordedChunksRef.current = [];
-      shieldCountRef.current = 0;
-
-      recordingMetaRef.current = {
+      setSourceMeta({
+        name: file.name,
+        objectUrl,
+        durationSeconds,
         width: targetW,
         height: targetH,
-        mimeType: mimeType || 'video/webm',
-        extension,
-        appsCount: apps.filter((a) => a.enabled).length,
-      };
+        sizeBytes: file.size,
+      });
+      setSegments([]);
+      setPendingStartSeconds(null);
+      setManualShield(false);
+      setCurrentTime(0);
+      setIsPlaying(false);
+      setActiveSection('studio');
+    } catch {
+      URL.revokeObjectURL(objectUrl);
+      setStudioError(
+        "Impossible d'ouvrir cette vidéo. Essayez un fichier MP4, MOV ou WEBM depuis votre galerie."
+      );
+    }
+  }, []);
+
+  const handleTogglePlay = useCallback(async () => {
+    const videoEl = sourceVideoRef.current;
+    if (!videoEl || !sourceMeta) return;
+    if (videoEl.paused) {
+      await ensureAudioGraph().catch(() => {});
+      if (speakerGainRef.current && audioCtxRef.current) {
+        speakerGainRef.current.gain.setValueAtTime(
+          configRef.current.keepOriginalAudio ? 1 : 0,
+          audioCtxRef.current.currentTime
+        );
+      }
+      if (videoEl.currentTime >= (sourceMeta.durationSeconds || 0) - 0.1) {
+        videoEl.currentTime = 0;
+      }
+      await videoEl.play().catch(() => {});
+      setIsPlaying(true);
+    } else {
+      videoEl.pause();
+      setIsPlaying(false);
+    }
+  }, [ensureAudioGraph, sourceMeta]);
+
+  const handleSeek = useCallback((sec: number) => {
+    const videoEl = sourceVideoRef.current;
+    if (!videoEl) return;
+    videoEl.currentTime = sec;
+    setCurrentTime(sec);
+  }, []);
+
+  // Sync play/pause state when preview ends
+  useEffect(() => {
+    const videoEl = sourceVideoRef.current;
+    if (!videoEl) return;
+    const onEnded = () => {
+      if (!isExportingRef.current) {
+        setIsPlaying(false);
+      }
+    };
+    videoEl.addEventListener('ended', onEnded);
+    return () => videoEl.removeEventListener('ended', onEnded);
+  }, []);
+
+  const handleMarkSegmentStart = () => {
+    setPendingStartSeconds(currentTime);
+  };
+
+  const handleMarkSegmentEnd = () => {
+    if (pendingStartSeconds === null) return;
+    const start = Math.min(pendingStartSeconds, currentTime);
+    const end = Math.max(pendingStartSeconds, currentTime);
+    const safeEnd = end - start < 0.5 ? Math.min(sourceMeta?.durationSeconds ?? start + 2, start + 2) : end;
+    setSegments((prev) => [
+      ...prev,
+      {
+        id: `seg-${Date.now()}`,
+        startSeconds: start,
+        endSeconds: safeEnd,
+        label: `Zone masquée #${prev.length + 1}`,
+      },
+    ]);
+    setPendingStartSeconds(null);
+  };
+
+  const handleQuickAddShield5s = () => {
+    if (!sourceMeta) return;
+    const start = currentTime;
+    const end = Math.min(sourceMeta.durationSeconds || start + 5, start + 5);
+    setSegments((prev) => [
+      ...prev,
+      {
+        id: `seg-${Date.now()}`,
+        startSeconds: start,
+        endSeconds: Math.max(start + 1, end),
+        label: `Zone masquée #${prev.length + 1}`,
+      },
+    ]);
+  };
+
+  const handleStartExport = useCallback(async () => {
+    const videoEl = sourceVideoRef.current;
+    const canvas = canvasRef.current;
+    const meta = sourceMetaRef.current;
+    if (!videoEl || !canvas || !meta) return;
+
+    setStudioError(null);
+    exportCancelledRef.current = false;
+
+    try {
+      videoEl.pause();
+      setIsPlaying(false);
+      setIsExporting(true);
+      setExportProgress(0);
+
+      // Lock dimensions before captureStream
+      canvas.width = meta.width;
+      canvas.height = meta.height;
+
+      await seekVideoTo(videoEl, 0);
+
+      const canvasStream = canvas.captureStream(30);
+      let hasAudioTrack = false;
+
+      if (configRef.current.keepOriginalAudio) {
+        try {
+          const exportDest = await ensureAudioGraph();
+          if (exportDest) {
+            // Mute speaker output during export while feeding full audio to MediaRecorder
+            if (speakerGainRef.current && audioCtxRef.current) {
+              speakerGainRef.current.gain.setValueAtTime(0, audioCtxRef.current.currentTime);
+            }
+            exportDest.stream.getAudioTracks().forEach((track) => {
+              canvasStream.addTrack(track);
+              hasAudioTrack = true;
+            });
+          }
+        } catch {
+          hasAudioTrack = false;
+        }
+      }
+
+      const { mimeType, extension } = pickSupportedRecorderMime(hasAudioTrack);
+      recordedChunksRef.current = [];
 
       let recorder: MediaRecorder;
       try {
-        const recorderOptions: MediaRecorderOptions = {
-          videoBitsPerSecond: 3_500_000,
-        };
-        if (mimeType) {
-          recorderOptions.mimeType = mimeType;
-        }
-        recorder = new MediaRecorder(canvasStream, recorderOptions);
+        const opts: MediaRecorderOptions = { videoBitsPerSecond: 4_000_000 };
+        if (mimeType) opts.mimeType = mimeType;
+        recorder = new MediaRecorder(canvasStream, opts);
       } catch {
-        // Fallback to browser default codec/bitrate if hardware options throw on Android
         recorder = new MediaRecorder(canvasStream);
-        recordingMetaRef.current.mimeType = recorder.mimeType || 'video/webm';
-        recordingMetaRef.current.extension = recordingMetaRef.current.mimeType.includes('mp4')
-          ? 'mp4'
-          : 'webm';
       }
+
+      const usedMime = recorder.mimeType || mimeType || 'video/webm';
+      const usedExt = usedMime.includes('mp4') ? 'mp4' : extension;
 
       recorder.ondataavailable = (evt) => {
         if (evt.data && evt.data.size > 0) {
@@ -627,364 +492,201 @@ export default function App() {
         }
       };
 
+      const finishExport = () => {
+        videoEl.removeEventListener('ended', onVideoEnded);
+        setIsExporting(false);
+        setIsPlaying(false);
+        if (speakerGainRef.current && audioCtxRef.current) {
+          speakerGainRef.current.gain.setValueAtTime(
+            configRef.current.keepOriginalAudio ? 1 : 0,
+            audioCtxRef.current.currentTime
+          );
+        }
+      };
+
       recorder.onstop = () => {
-        const meta = recordingMetaRef.current;
-        const blobType = recordedChunksRef.current[0]?.type || meta.mimeType || 'video/webm';
+        finishExport();
+        if (exportCancelledRef.current) return;
+
+        const blobType = recordedChunksRef.current[0]?.type || usedMime;
         const blob = new Blob(recordedChunksRef.current, { type: blobType });
         if (blob.size > 0) {
           const blobUrl = URL.createObjectURL(blob);
-          const ext = blobType.includes('mp4') ? 'mp4' : meta.extension;
-          setRecordings((prev) => {
-            const clip: RecordingClip = {
-              id: `clip-${Date.now()}`,
-              title: `CYBER.MK Live #${prev.length + 1}`,
+          const ext = blobType.includes('mp4') ? 'mp4' : usedExt;
+          setExportsList((prev) => [
+            {
+              id: `exp-${Date.now()}`,
+              title: `${meta.name.replace(/\.[^.]+$/, '')} · CYBER.MK`,
               blobUrl,
               blob,
               mimeType: blobType,
               extension: ext,
-              durationSeconds: Math.max(1, elapsedRef.current),
+              durationSeconds: meta.durationSeconds,
               sizeBytes: blob.size,
               width: meta.width,
               height: meta.height,
               createdAt: Date.now(),
-              shieldCount: shieldCountRef.current,
-              authorizedAppsCount: meta.appsCount,
-            };
-            return [clip, ...prev];
-          });
-          setActiveSection('recordings');
+              shieldSegmentsCount: segmentsRef.current.length,
+              grade: configRef.current.videoGrade,
+            },
+            ...prev,
+          ]);
+          setExportProgress(100);
+          setActiveSection('exports');
         } else {
-          setCaptureError(
-            "La vidéo enregistrée était vide. Réessayez en laissant tourner la diffusion quelques secondes."
+          setStudioError(
+            "Le fichier généré était vide. Essayez avec une autre vidéo MP4 ou désactivez le son d'origine."
           );
         }
-        setIsRecording(false);
       };
 
-      recorder.start(1000);
-      mediaRecorderRef.current = recorder;
-
-      setElapsedSeconds(0);
-      setCaptureMode(mode);
-      setActiveTrackLabel(label);
-      setIsLive(true);
-      setIsRecording(true);
-      setIsPaused(false);
-      setActiveSection('monitor');
-      appendGuardEvent(
-        'started',
-        `Direct lancé (${mode === 'camera' ? 'Caméra' : mode === 'file' ? 'Vidéo locale' : 'Écran'})`
-      );
-    },
-    [apps, appendGuardEvent]
-  );
-
-  const startScreenShare = useCallback(async () => {
-    setCaptureError(null);
-    setIsPreShareModalOpen(false);
-    setHasConfirmedAppsInSession(true);
-
-    if (!navigator.mediaDevices || typeof navigator.mediaDevices.getDisplayMedia !== 'function') {
-      setCaptureError(
-        "Le partage d'écran web n'est pas disponible sur ce navigateur mobile. Utilisez le bouton « Caméra » ou « Importer vidéo » juste en dessous pour diffuser et enregistrer avec CYBER.MK."
-      );
-      setActiveSection('monitor');
-      return;
-    }
-
-    try {
-      let displayStream: MediaStream;
-      try {
-        displayStream = await navigator.mediaDevices.getDisplayMedia({
-          video: true,
-          audio: true,
-        });
-      } catch {
-        displayStream = await navigator.mediaDevices.getDisplayMedia({
-          video: true,
-          audio: false,
-        });
-      }
-
-      const videoTrack = displayStream.getVideoTracks()[0];
-      if (!videoTrack) {
-        throw new Error('Aucun flux vidéo détecté.');
-      }
-
-      const videoEl = sourceVideoRef.current;
-      if (videoEl) {
-        videoEl.srcObject = displayStream;
-        await videoEl.play().catch(() => {});
-      }
-
-      displayStreamRef.current = displayStream;
-      videoTrack.addEventListener('ended', () => {
-        stopBroadcast();
-      });
-
-      await beginRecordingPipeline('screen', videoTrack.label || 'Écran partagé', displayStream);
-    } catch (err) {
-      const name = err instanceof Error ? err.name : '';
-      const msg =
-        name === 'NotAllowedError'
-          ? "Autorisation de partage d'écran refusée ou annulée."
-          : "Le partage d'écran a été bloqué par l'appareil ou le navigateur. Essayez « Caméra » ou « Importer vidéo » ci-dessous.";
-      setCaptureError(msg);
-      setActiveSection('monitor');
-    }
-  }, [beginRecordingPipeline, stopBroadcast]);
-
-  const startCameraCapture = useCallback(async () => {
-    setCaptureError(null);
-    setIsPreShareModalOpen(false);
-    setHasConfirmedAppsInSession(true);
-
-    if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
-      setCaptureError("L'accès à la caméra n'est pas disponible sur ce navigateur.");
-      return;
-    }
-
-    try {
-      const camStream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: { ideal: 'environment' } },
-        audio: configRef.current.includeMicAudio,
-      });
-
-      const videoTrack = camStream.getVideoTracks()[0];
-      if (!videoTrack) {
-        throw new Error('Aucune piste caméra.');
-      }
-
-      const videoEl = sourceVideoRef.current;
-      if (videoEl) {
-        videoEl.srcObject = camStream;
-        await videoEl.play().catch(() => {});
-      }
-
-      displayStreamRef.current = camStream;
-      videoTrack.addEventListener('ended', () => {
-        stopBroadcast();
-      });
-
-      await beginRecordingPipeline('camera', videoTrack.label || 'Caméra en direct', camStream);
-    } catch {
-      setCaptureError(
-        "Impossible d'ouvrir la caméra. Vérifiez l'autorisation caméra dans les paramètres du navigateur."
-      );
-    }
-  }, [beginRecordingPipeline, stopBroadcast]);
-
-  const startVideoFileBroadcast = useCallback(
-    async (file: File) => {
-      setCaptureError(null);
-      setIsPreShareModalOpen(false);
-      setHasConfirmedAppsInSession(true);
-
-      const videoEl = sourceVideoRef.current;
-      if (!videoEl) return;
-
-      try {
-        if (fileObjectUrlRef.current) {
-          URL.revokeObjectURL(fileObjectUrlRef.current);
+      const onVideoEnded = () => {
+        if (recorder.state !== 'inactive') {
+          try {
+            recorder.requestData();
+          } catch {
+            // Ignore
+          }
+          recorder.stop();
         }
-        const url = URL.createObjectURL(file);
-        fileObjectUrlRef.current = url;
+      };
 
-        videoEl.srcObject = null;
-        videoEl.src = url;
-        videoEl.loop = false;
-        await videoEl.play();
-
-        videoEl.onended = () => {
-          stopBroadcast();
-        };
-
-        await beginRecordingPipeline('file', file.name, null);
-      } catch {
-        setCaptureError("Impossible de lire ce fichier vidéo sur votre appareil.");
-      }
-    },
-    [beginRecordingPipeline, stopBroadcast]
-  );
-
-  const handlePrimaryShareClick = () => {
-    if (isLive) {
-      stopBroadcast();
-      return;
-    }
-    if (!hasConfirmedAppsInSession) {
-      setIsPreShareModalOpen(true);
-      return;
-    }
-    startScreenShare();
-  };
-
-  const handleTogglePause = () => {
-    const recorder = mediaRecorderRef.current;
-    if (!recorder) return;
-    if (recorder.state === 'recording') {
-      recorder.pause();
-      setIsPaused(true);
-    } else if (recorder.state === 'paused') {
-      recorder.resume();
-      setIsPaused(false);
-    }
-  };
-
-  const handleToggleShield = () => {
-    setManualShield((prev) => {
-      const next = !prev;
-      if (isLive) {
-        appendGuardEvent(
-          next ? 'shield_engaged' : 'shield_released',
-          next ? 'Bouclier activé manuellement' : 'Bouclier désactivé manuellement'
-        );
-      }
-      return next;
-    });
-  };
-
-  const handleOpenPip = async () => {
-    const canvas = canvasRef.current;
-    const pipVideo = pipVideoRef.current;
-    if (!canvas || !pipVideo) return;
-    try {
-      if (document.pictureInPictureElement) {
-        await document.exitPictureInPicture();
-        return;
-      }
-      const stream = canvas.captureStream(30);
-      pipVideo.srcObject = stream;
-      await pipVideo.play();
-      if (pipVideo.requestPictureInPicture) {
-        await pipVideo.requestPictureInPicture();
-      }
+      videoEl.addEventListener('ended', onVideoEnded);
+      recorderRef.current = recorder;
+      recorder.start(500);
+      await videoEl.play();
+      setIsPlaying(true);
     } catch {
-      setCaptureError(
-        "La fenêtre flottante (Picture-in-Picture) n'est pas prise en charge sur cet appareil."
-      );
+      setIsExporting(false);
+      setIsPlaying(false);
+      setStudioError("La transformation vidéo a échoué sur ce navigateur. Vérifiez le format du fichier.");
     }
+  }, [ensureAudioGraph]);
+
+  const handleCancelExport = () => {
+    exportCancelledRef.current = true;
+    const videoEl = sourceVideoRef.current;
+    if (videoEl) {
+      videoEl.pause();
+    }
+    const recorder = recorderRef.current;
+    if (recorder && recorder.state !== 'inactive') {
+      recorder.stop();
+    }
+    setIsExporting(false);
+    setIsPlaying(false);
+    setExportProgress(0);
   };
 
-  const handleToggleApp = (id: string) => {
-    setApps((prev) =>
-      prev.map((app) => (app.id === id ? { ...app, enabled: !app.enabled } : app))
-    );
-  };
-
-  const handleAddCustomApp = (name: string) => {
-    const clean = name.trim();
-    if (!clean) return;
-    const keyword = clean.toLowerCase().replace(/^https?:\/\//, '').split('/')[0];
-    setApps((prev) => [
-      {
-        id: `custom-${Date.now()}`,
-        name: clean,
-        category: 'custom',
-        keywords: [keyword],
-        enabled: true,
-      },
-      ...prev,
-    ]);
-  };
-
-  const handleRemoveCustomApp = (id: string) => {
-    setApps((prev) => prev.filter((a) => a.id !== id));
-  };
-
-  const handleDeleteRecording = (id: string) => {
-    setRecordings((prev) => {
+  const handleDeleteExport = (id: string) => {
+    setExportsList((prev) => {
       const target = prev.find((r) => r.id === id);
-      if (target) {
-        URL.revokeObjectURL(target.blobUrl);
-      }
+      if (target) URL.revokeObjectURL(target.blobUrl);
       return prev.filter((r) => r.id !== id);
     });
   };
 
+  const handlePrimaryHeaderAction = () => {
+    if (!sourceMeta) {
+      quickUploadRef.current?.click();
+      return;
+    }
+    if (!isExporting) {
+      setActiveSection('studio');
+      handleStartExport();
+    }
+  };
+
   return (
     <div className="min-h-dvh bg-[#050505] pb-20 text-white md:pb-12">
-      {/* Offscreen active video elements (must NOT use display:none so mobile browsers decode frames) */}
+      <input
+        ref={quickUploadRef}
+        type="file"
+        accept="video/*"
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          if (file) handleSelectFile(file);
+          e.target.value = '';
+        }}
+        className="hidden"
+      />
+
+      {/* Offscreen active video decoder (not display:none so mobile browsers decode every frame) */}
       <video
         ref={sourceVideoRef}
-        muted
         playsInline
-        autoPlay
-        className="pointer-events-none fixed left-0 top-0 -z-50 h-px w-px opacity-[0.001]"
-      />
-      <video
-        ref={pipVideoRef}
-        muted
-        playsInline
-        autoPlay
+        preload="auto"
         className="pointer-events-none fixed left-0 top-0 -z-50 h-px w-px opacity-[0.001]"
       />
 
       <TopBar
         activeSection={activeSection}
         onNavigate={setActiveSection}
-        isLive={isLive}
-        recordingsCount={recordings.length}
-        onPrimaryAction={handlePrimaryShareClick}
+        hasVideo={Boolean(sourceMeta)}
+        isExporting={isExporting}
+        exportsCount={exportsList.length}
+        onPrimaryAction={handlePrimaryHeaderAction}
       />
 
       <main className="mx-auto max-w-7xl px-4 py-6 sm:px-6 sm:py-8">
-        {activeSection === 'apps' && (
-          <AppSelectorPanel
-            apps={apps}
+        {activeSection === 'import' && (
+          <GalleryUploadPanel
+            sourceMeta={sourceMeta}
             config={config}
-            isLive={isLive}
-            onToggleApp={handleToggleApp}
-            onAddCustomApp={handleAddCustomApp}
-            onRemoveCustomApp={handleRemoveCustomApp}
-            onSelectAll={() => setApps((prev) => prev.map((a) => ({ ...a, enabled: true })))}
-            onClearAll={() => setApps((prev) => prev.map((a) => ({ ...a, enabled: false })))}
+            onSelectFile={handleSelectFile}
             onUpdateConfig={(patch) => setConfig((prev) => ({ ...prev, ...patch }))}
-            onStartShare={startScreenShare}
+            onOpenStudio={() => setActiveSection('studio')}
           />
         )}
 
-        {/* Keep BroadcastMonitor mounted across tab switches so canvas captureStream never breaks */}
+        {/* Keep Studio Monitor mounted so canvas never loses state */}
         <div
           className={
-            activeSection === 'monitor'
+            activeSection === 'studio'
               ? 'block'
               : 'pointer-events-none fixed left-0 top-0 -z-50 h-px w-px overflow-hidden opacity-[0.001]'
           }
-          aria-hidden={activeSection !== 'monitor'}
+          aria-hidden={activeSection !== 'studio'}
         >
-          <BroadcastMonitor
+          <VideoStudioMonitor
             canvasRef={canvasRef}
-            isLive={isLive}
-            captureMode={captureMode}
-            supportsScreenShare={supportsScreenShare}
-            isRecording={isRecording}
-            isPaused={isPaused}
+            sourceMeta={sourceMeta}
+            isPlaying={isPlaying}
+            isExporting={isExporting}
+            exportProgress={exportProgress}
+            currentTime={currentTime}
+            duration={sourceMeta?.durationSeconds ?? 0}
+            manualShield={manualShield}
             isShieldActive={isShieldActive}
-            shieldReason={activeShieldReason}
-            activeTrackLabel={activeTrackLabel}
-            resolution={resolution}
-            elapsedSeconds={elapsedSeconds}
+            shieldReason={
+              shieldReason ||
+              (pendingStartSeconds !== null
+                ? `DÉBUT SÉLECTIONNÉ À ${formatTimecode(pendingStartSeconds)}`
+                : '')
+            }
+            pendingStartSeconds={pendingStartSeconds}
+            segments={segments}
             config={config}
-            guardEvents={guardEvents}
-            captureError={captureError}
-            onStartShare={handlePrimaryShareClick}
-            onStartCamera={startCameraCapture}
-            onStartVideoFile={startVideoFileBroadcast}
-            onStopShare={stopBroadcast}
-            onTogglePause={handleTogglePause}
-            onToggleShield={handleToggleShield}
-            onOpenPip={handleOpenPip}
+            studioError={studioError}
+            onSelectFile={handleSelectFile}
+            onTogglePlay={handleTogglePlay}
+            onSeek={handleSeek}
+            onToggleManualShield={() => setManualShield((prev) => !prev)}
+            onMarkSegmentStart={handleMarkSegmentStart}
+            onMarkSegmentEnd={handleMarkSegmentEnd}
+            onQuickAddShield5s={handleQuickAddShield5s}
+            onRemoveSegment={(id) => setSegments((prev) => prev.filter((s) => s.id !== id))}
+            onStartExport={handleStartExport}
+            onCancelExport={handleCancelExport}
             onUpdateConfig={(patch) => setConfig((prev) => ({ ...prev, ...patch }))}
-            onEditApps={() => setActiveSection('apps')}
           />
         </div>
 
-        {activeSection === 'recordings' && (
-          <RecordingsArchive
-            recordings={recordings}
-            onDeleteRecording={handleDeleteRecording}
-            onGoToMonitor={() => setActiveSection('monitor')}
+        {activeSection === 'exports' && (
+          <ExportsArchive
+            exportsList={exportsList}
+            onDeleteExport={handleDeleteExport}
+            onGoToStudio={() => setActiveSection('studio')}
           />
         )}
       </main>
@@ -996,130 +698,35 @@ export default function App() {
       >
         <button
           type="button"
-          onClick={() => setActiveSection('apps')}
+          onClick={() => setActiveSection('import')}
           className={`flex cursor-pointer flex-col items-center justify-center gap-0.5 text-[11px] font-black transition-colors ${
-            activeSection === 'apps' ? 'bg-white text-black' : 'text-neutral-400'
+            activeSection === 'import' ? 'bg-white text-black' : 'text-neutral-400'
           }`}
         >
-          <AppWindow className="h-4 w-4" aria-hidden="true" />
-          <span>Applications</span>
+          <Upload className="h-4 w-4" aria-hidden="true" />
+          <span>Galerie</span>
         </button>
         <button
           type="button"
-          onClick={() => setActiveSection('monitor')}
+          onClick={() => setActiveSection('studio')}
           className={`flex cursor-pointer flex-col items-center justify-center gap-0.5 text-[11px] font-black transition-colors ${
-            activeSection === 'monitor' ? 'bg-white text-black' : 'text-neutral-400'
+            activeSection === 'studio' ? 'bg-white text-black' : 'text-neutral-400'
           }`}
         >
-          <Tv className="h-4 w-4" aria-hidden="true" />
-          <span>Moniteur TV</span>
+          <Sliders className="h-4 w-4" aria-hidden="true" />
+          <span>Studio TV</span>
         </button>
         <button
           type="button"
-          onClick={() => setActiveSection('recordings')}
+          onClick={() => setActiveSection('exports')}
           className={`flex cursor-pointer flex-col items-center justify-center gap-0.5 text-[11px] font-black transition-colors ${
-            activeSection === 'recordings' ? 'bg-white text-black' : 'text-neutral-400'
+            activeSection === 'exports' ? 'bg-white text-black' : 'text-neutral-400'
           }`}
         >
           <Film className="h-4 w-4" aria-hidden="true" />
-          <span>{recordings.length > 0 ? `Vidéos (${recordings.length})` : 'Vidéos'}</span>
+          <span>{exportsList.length > 0 ? `Export (${exportsList.length})` : 'Export'}</span>
         </button>
       </nav>
-
-      {/* Pre-Share Authorized App Selection Prompt */}
-      {isPreShareModalOpen && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="pre-share-title"
-          className="fixed inset-0 z-50 flex items-end justify-center bg-black/85 p-0 backdrop-blur-sm sm:items-center sm:p-4"
-        >
-          <div className="w-full max-w-xl border border-white bg-[#080808] p-5 sm:p-6">
-            <div className="flex items-start justify-between gap-4 border-b border-white/15 pb-4">
-              <div>
-                <p className="font-mono text-xs font-bold text-neutral-400">
-                  CYBER.MK · AUTORISATIONS AVANT PARTAGE
-                </p>
-                <h2
-                  id="pre-share-title"
-                  className="mt-1 font-display text-xl font-black text-white sm:text-2xl"
-                >
-                  Quelles applications autorisez-vous dans le live ?
-                </h2>
-              </div>
-              <button
-                type="button"
-                onClick={() => setIsPreShareModalOpen(false)}
-                aria-label="Fermer"
-                className="flex min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center border border-white/25 text-white hover:border-white"
-              >
-                <X className="h-5 w-5" aria-hidden="true" />
-              </button>
-            </div>
-
-            <p className="mt-3 text-xs font-bold text-neutral-400 sm:text-sm">
-              Cochez les applications qui apparaîtront en vidéo continue. Toute autre page ou application déclenchera l&apos;écran de protection CYBER.MK.
-            </p>
-
-            <div className="mt-4 grid max-h-[44vh] grid-cols-2 gap-2.5 overflow-y-auto pr-1 sm:grid-cols-3">
-              {apps.map((app) => (
-                <button
-                  key={app.id}
-                  type="button"
-                  onClick={() => handleToggleApp(app.id)}
-                  aria-pressed={app.enabled}
-                  className={`flex min-h-[44px] cursor-pointer items-center gap-2 border px-3 py-2 text-left text-xs font-black transition-colors ${
-                    app.enabled
-                      ? 'border-white bg-white text-black'
-                      : 'border-white/20 bg-black text-white hover:border-white/50'
-                  }`}
-                >
-                  <span
-                    className={`flex h-4 w-4 shrink-0 items-center justify-center border ${
-                      app.enabled ? 'border-black bg-black text-white' : 'border-white/40'
-                    }`}
-                  >
-                    {app.enabled && <Check className="h-3 w-3 stroke-[3]" aria-hidden="true" />}
-                  </span>
-                  <span className="truncate">{app.name}</span>
-                </button>
-              ))}
-            </div>
-
-            <div className="mt-5 flex flex-col gap-3 border-t border-white/15 pt-4 sm:flex-row sm:items-center sm:justify-between">
-              <button
-                type="button"
-                onClick={() => {
-                  setIsPreShareModalOpen(false);
-                  setActiveSection('apps');
-                }}
-                className="min-h-[44px] cursor-pointer border border-white/25 bg-black px-4 py-2 text-xs font-bold text-white hover:border-white"
-              >
-                Ajouter d&apos;autres apps
-              </button>
-
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  onClick={startCameraCapture}
-                  className="inline-flex min-h-[48px] cursor-pointer items-center justify-center gap-2 border border-white/30 bg-black px-4 py-2.5 font-display text-xs font-black uppercase tracking-wider text-white transition-colors hover:border-white"
-                >
-                  <span>Caméra live</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={startScreenShare}
-                  className="inline-flex min-h-[48px] cursor-pointer items-center justify-center gap-2 bg-white px-5 py-2.5 font-display text-xs font-black uppercase tracking-wider text-black transition-colors hover:bg-neutral-200"
-                >
-                  <MonitorPlay className="h-4 w-4" aria-hidden="true" />
-                  <span>Partager l&apos;écran</span>
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
     </div>
   );
 }
