@@ -18,6 +18,11 @@ import {
   renderBroadcastFrame,
 } from './utils/canvasCompositor';
 import { scheduleCyberIntroAudio } from './utils/cyberAudioSynth';
+import {
+  Mp4ExportController,
+  createMp4ExportController,
+  probeWebCodecsMp4Support,
+} from './utils/mp4ExportEngine';
 
 const DEFAULT_CONFIG: StudioConfig = {
   videoGrade: 'cyber-noir',
@@ -64,17 +69,22 @@ function pickSupportedRecorderMime(hasAudio: boolean): { mimeType: string; exten
   }
   const candidates = hasAudio
     ? [
+        { mimeType: 'video/mp4;codecs=avc1.4d002a,mp4a.40.2', extension: 'mp4' },
+        { mimeType: 'video/mp4;codecs=avc1.42E01E,mp4a.40.2', extension: 'mp4' },
+        { mimeType: 'video/mp4;codecs=avc1,mp4a.40.2', extension: 'mp4' },
+        { mimeType: 'video/mp4', extension: 'mp4' },
         { mimeType: 'video/webm;codecs=vp8,opus', extension: 'webm' },
         { mimeType: 'video/webm;codecs=vp9,opus', extension: 'webm' },
         { mimeType: 'video/webm', extension: 'webm' },
-        { mimeType: 'video/mp4', extension: 'mp4' },
       ]
     : [
+        { mimeType: 'video/mp4;codecs=avc1.4d002a', extension: 'mp4' },
+        { mimeType: 'video/mp4;codecs=avc1.42E01E', extension: 'mp4' },
+        { mimeType: 'video/mp4;codecs=avc1', extension: 'mp4' },
+        { mimeType: 'video/mp4', extension: 'mp4' },
         { mimeType: 'video/webm;codecs=vp8', extension: 'webm' },
         { mimeType: 'video/webm;codecs=vp9', extension: 'webm' },
         { mimeType: 'video/webm', extension: 'webm' },
-        { mimeType: 'video/mp4;codecs=avc1', extension: 'mp4' },
-        { mimeType: 'video/mp4', extension: 'mp4' },
       ];
 
   for (const c of candidates) {
@@ -196,6 +206,7 @@ export default function App() {
   const shieldImgRef = useRef<HTMLImageElement | null>(null);
 
   const audioCtxRef = useRef<AudioContext | null>(null);
+  const masterMixRef = useRef<GainNode | null>(null);
   const videoGainRef = useRef<GainNode | null>(null);
   const voiceNormalGainRef = useRef<GainNode | null>(null);
   const voiceCyberGainRef = useRef<GainNode | null>(null);
@@ -210,6 +221,8 @@ export default function App() {
   const micStartMsRef = useRef<number>(0);
 
   const recorderRef = useRef<MediaRecorder | null>(null);
+  const mp4ControllerRef = useRef<Mp4ExportController | null>(null);
+  const exportStartMsRef = useRef<number>(0);
   const recordedChunksRef = useRef<Blob[]>([]);
   const exportCancelledRef = useRef(false);
   const introTimerRef = useRef<number | null>(null);
@@ -364,6 +377,7 @@ export default function App() {
       voiceOutGain.connect(masterMix);
 
       audioCtxRef.current = ctx;
+      masterMixRef.current = masterMix;
       videoGainRef.current = videoGain;
       voiceNormalGainRef.current = voiceNormalGain;
       voiceCyberGainRef.current = voiceCyberGain;
@@ -459,6 +473,10 @@ export default function App() {
         maskImage: maskImgRef.current,
         shieldImage: shieldImgRef.current,
       });
+
+      if (isExportingRef.current && mp4ControllerRef.current) {
+        mp4ControllerRef.current.pushVideoFrame(canvas, now - exportStartMsRef.current);
+      }
 
       if (isExportingRef.current && meta) {
         const introSec = cfg.cinematicIntroEnabled ? cfg.cinematicIntroSeconds : 0;
@@ -867,15 +885,14 @@ export default function App() {
     try {
       const cfg = configRef.current;
       const isMutedAll = cfg.voiceMode === 'muted';
-      const needsAudioGraph =
+      const wantsAudioInOutput =
         !isMutedAll &&
         (cfg.keepOriginalAudio ||
           (cfg.voiceMode === 'voiceover' && Boolean(voiceTrackRef.current)) ||
           (cfg.cinematicIntroEnabled && cfg.introAudioEnabled));
 
-      if (needsAudioGraph) {
-        await ensureAudioGraph().catch(() => null);
-      }
+      // Always initialize Web Audio graph during export so AAC audio track & keep-alive work reliably
+      await ensureAudioGraph().catch(() => null);
 
       // Synchronously unlock both <video> and <audio> elements inside click gesture for mobile autoplay policy
       try {
@@ -907,51 +924,52 @@ export default function App() {
         await seekMediaTo(voiceEl, 0);
       }
 
-      const canvasStream = canvas.captureStream(30);
-      let hasAudioTrack = false;
-
-      if (needsAudioGraph && audioCtxRef.current && exportDestRef.current) {
-        try {
-          if (speakerGainRef.current) {
-            speakerGainRef.current.gain.setValueAtTime(0, audioCtxRef.current.currentTime);
-          }
-
-          applyAudioRoutingGains(false);
-
-          keepAliveOsc = audioCtxRef.current.createOscillator();
-          keepAliveGain = audioCtxRef.current.createGain();
-          keepAliveGain.gain.setValueAtTime(0.00001, audioCtxRef.current.currentTime);
-          keepAliveOsc.connect(keepAliveGain);
-          keepAliveGain.connect(exportDestRef.current);
-          keepAliveOsc.start();
-
-          exportDestRef.current.stream.getAudioTracks().forEach((track) => {
-            canvasStream.addTrack(track);
-            hasAudioTrack = true;
-          });
-        } catch {
-          hasAudioTrack = false;
-        }
+      if (speakerGainRef.current && audioCtxRef.current) {
+        speakerGainRef.current.gain.setValueAtTime(0, audioCtxRef.current.currentTime);
       }
+      applyAudioRoutingGains(false);
 
-      const { mimeType, extension } = pickSupportedRecorderMime(hasAudioTrack);
-      recordedChunksRef.current = [];
+      const sampleRate = audioCtxRef.current?.sampleRate || 48000;
+      const webCodecsCaps = await probeWebCodecsMp4Support(1280, 720, sampleRate);
+      const canUseWebCodecsMp4 =
+        webCodecsCaps.supported &&
+        webCodecsCaps.videoConfig !== null &&
+        (!wantsAudioInOutput || webCodecsCaps.audioConfig !== null);
 
-      let recorder: MediaRecorder;
-      try {
-        const opts: MediaRecorderOptions = { videoBitsPerSecond: 2_800_000 };
-        if (mimeType) opts.mimeType = mimeType;
-        recorder = new MediaRecorder(canvasStream, opts);
-      } catch {
-        recorder = new MediaRecorder(canvasStream);
-      }
+      const totalExportSec =
+        (cfg.cinematicIntroEnabled ? cfg.cinematicIntroSeconds : 0) + meta.durationSeconds;
 
-      const usedMime = recorder.mimeType || mimeType || 'video/webm';
-      const usedExt = usedMime.includes('mp4') ? 'mp4' : extension;
+      let exportFinalized = false;
 
-      recorder.ondataavailable = (evt) => {
-        if (evt.data && evt.data.size > 0) {
-          recordedChunksRef.current.push(evt.data);
+      const saveCompletedBlob = (blob: Blob, mime: string, ext: string) => {
+        if (blob.size > 0) {
+          const blobUrl = URL.createObjectURL(blob);
+          setExportsList((prev) => [
+            {
+              id: `exp-${Date.now()}`,
+              title: `${meta.name.replace(/\.[^.]+$/, '')} · CYBER.MK`,
+              blobUrl,
+              blob,
+              mimeType: mime,
+              extension: ext,
+              durationSeconds: totalExportSec,
+              sizeBytes: blob.size,
+              width: 1280,
+              height: 720,
+              createdAt: Date.now(),
+              shieldSegmentsCount: segmentsRef.current.length,
+              hasCinematicIntro: cfg.cinematicIntroEnabled,
+              grade: cfg.videoGrade,
+              voiceMode: cfg.voiceMode,
+            },
+            ...prev,
+          ]);
+          setExportProgress(100);
+          setActiveSection('exports');
+        } else {
+          setStudioError(
+            "Le fichier généré était vide. Essayez avec une autre vidéo MP4 ou activez le mode « Masquer voix »."
+          );
         }
       };
 
@@ -975,7 +993,7 @@ export default function App() {
         }
       };
 
-      const finishExport = () => {
+      const finishUiState = () => {
         videoEl.removeEventListener('ended', onVideoEnded);
         videoEl.removeEventListener('timeupdate', onVideoTimeUpdate);
         if (voiceEl) voiceEl.pause();
@@ -991,60 +1009,10 @@ export default function App() {
         }
       };
 
-      recorder.onstop = () => {
-        finishExport();
-        if (exportCancelledRef.current) return;
-
-        const blobType = recordedChunksRef.current[0]?.type || usedMime;
-        const blob = new Blob(recordedChunksRef.current, { type: blobType });
-        if (blob.size > 0) {
-          const blobUrl = URL.createObjectURL(blob);
-          const ext = blobType.includes('mp4') ? 'mp4' : usedExt;
-          const totalExportSec =
-            (cfg.cinematicIntroEnabled ? cfg.cinematicIntroSeconds : 0) + meta.durationSeconds;
-
-          setExportsList((prev) => [
-            {
-              id: `exp-${Date.now()}`,
-              title: `${meta.name.replace(/\.[^.]+$/, '')} · CYBER.MK`,
-              blobUrl,
-              blob,
-              mimeType: blobType,
-              extension: ext,
-              durationSeconds: totalExportSec,
-              sizeBytes: blob.size,
-              width: 1280,
-              height: 720,
-              createdAt: Date.now(),
-              shieldSegmentsCount: segmentsRef.current.length,
-              hasCinematicIntro: cfg.cinematicIntroEnabled,
-              grade: cfg.videoGrade,
-              voiceMode: cfg.voiceMode,
-            },
-            ...prev,
-          ]);
-          setExportProgress(100);
-          setActiveSection('exports');
-        } else {
-          setStudioError(
-            "Le fichier généré était vide. Essayez avec une autre vidéo MP4 ou activez le mode « Masquer toute voix »."
-          );
-        }
-      };
-
-      const triggerRecorderStop = () => {
-        if (recorder.state !== 'inactive') {
-          try {
-            recorder.requestData();
-          } catch {
-            // Ignore
-          }
-          recorder.stop();
-        }
-      };
+      let triggerStop: () => void = () => {};
 
       const onVideoEnded = () => {
-        triggerRecorderStop();
+        triggerStop();
       };
 
       const onVideoTimeUpdate = () => {
@@ -1054,14 +1022,105 @@ export default function App() {
           videoEl.currentTime >= meta.durationSeconds - 0.04 &&
           videoEl.ended
         ) {
-          triggerRecorderStop();
+          triggerStop();
         }
       };
 
+      if (canUseWebCodecsMp4 && webCodecsCaps.videoConfig) {
+        const controller = createMp4ExportController(
+          1280,
+          720,
+          webCodecsCaps.videoConfig,
+          webCodecsCaps.audioConfig
+        );
+        mp4ControllerRef.current = controller;
+        exportStartMsRef.current = performance.now();
+
+        if (controller.hasAudio && audioCtxRef.current && masterMixRef.current) {
+          controller.startAudioCapture(audioCtxRef.current, masterMixRef.current);
+        }
+
+        triggerStop = async () => {
+          if (exportFinalized) return;
+          exportFinalized = true;
+          mp4ControllerRef.current = null;
+          const mp4Blob = await controller.finalize();
+          finishUiState();
+          if (!exportCancelledRef.current) {
+            saveCompletedBlob(mp4Blob, 'video/mp4', 'mp4');
+          }
+        };
+      } else {
+        const canvasStream = canvas.captureStream(30);
+        let hasAudioTrack = false;
+
+        if (wantsAudioInOutput && audioCtxRef.current && exportDestRef.current) {
+          try {
+            keepAliveOsc = audioCtxRef.current.createOscillator();
+            keepAliveGain = audioCtxRef.current.createGain();
+            keepAliveGain.gain.setValueAtTime(0.00001, audioCtxRef.current.currentTime);
+            keepAliveOsc.connect(keepAliveGain);
+            keepAliveGain.connect(exportDestRef.current);
+            keepAliveOsc.start();
+
+            exportDestRef.current.stream.getAudioTracks().forEach((track) => {
+              canvasStream.addTrack(track);
+              hasAudioTrack = true;
+            });
+          } catch {
+            hasAudioTrack = false;
+          }
+        }
+
+        const { mimeType, extension } = pickSupportedRecorderMime(hasAudioTrack);
+        recordedChunksRef.current = [];
+
+        let recorder: MediaRecorder;
+        try {
+          const opts: MediaRecorderOptions = { videoBitsPerSecond: 2_800_000 };
+          if (mimeType) opts.mimeType = mimeType;
+          recorder = new MediaRecorder(canvasStream, opts);
+        } catch {
+          recorder = new MediaRecorder(canvasStream);
+        }
+
+        const usedMime = recorder.mimeType || mimeType || 'video/mp4';
+        const usedExt = usedMime.includes('mp4') ? 'mp4' : extension;
+
+        recorder.ondataavailable = (evt) => {
+          if (evt.data && evt.data.size > 0) {
+            recordedChunksRef.current.push(evt.data);
+          }
+        };
+
+        recorder.onstop = () => {
+          finishUiState();
+          if (exportCancelledRef.current) return;
+          const blobType = recordedChunksRef.current[0]?.type || usedMime;
+          const blob = new Blob(recordedChunksRef.current, { type: blobType });
+          const ext = blobType.includes('mp4') ? 'mp4' : usedExt;
+          saveCompletedBlob(blob, blobType, ext);
+        };
+
+        recorderRef.current = recorder;
+        recorder.start(500);
+
+        triggerStop = () => {
+          if (exportFinalized) return;
+          exportFinalized = true;
+          if (recorder.state !== 'inactive') {
+            try {
+              recorder.requestData();
+            } catch {
+              // Ignore
+            }
+            recorder.stop();
+          }
+        };
+      }
+
       videoEl.addEventListener('ended', onVideoEnded);
       videoEl.addEventListener('timeupdate', onVideoTimeUpdate);
-      recorderRef.current = recorder;
-      recorder.start(500);
 
       const startSourceVideoPlayback = async () => {
         if (exportCancelledRef.current) return;
@@ -1098,11 +1157,11 @@ export default function App() {
           !isMutedAll &&
           cfg.introAudioEnabled &&
           audioCtxRef.current &&
-          exportDestRef.current
+          masterMixRef.current
         ) {
           stopIntroAudioRef.current = scheduleCyberIntroAudio(
             audioCtxRef.current,
-            exportDestRef.current,
+            masterMixRef.current,
             introSec
           );
         }
@@ -1117,6 +1176,10 @@ export default function App() {
         await startSourceVideoPlayback();
       }
     } catch {
+      if (mp4ControllerRef.current) {
+        mp4ControllerRef.current.abort();
+        mp4ControllerRef.current = null;
+      }
       stopIntroPlayback();
       setIsExporting(false);
       setIsPlaying(false);
@@ -1131,6 +1194,10 @@ export default function App() {
     const voiceEl = voiceAudioRef.current;
     if (videoEl) videoEl.pause();
     if (voiceEl) voiceEl.pause();
+    if (mp4ControllerRef.current) {
+      mp4ControllerRef.current.abort();
+      mp4ControllerRef.current = null;
+    }
     const recorder = recorderRef.current;
     if (recorder && recorder.state !== 'inactive') {
       recorder.stop();

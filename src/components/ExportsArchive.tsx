@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Download, Film, Play, Trash2 } from 'lucide-react';
+import { Download, Film, Play, Share2, Trash2 } from 'lucide-react';
 import { ExportedVideo } from '../types/broadcast';
 import { formatTimecode } from '../utils/canvasCompositor';
 
@@ -29,6 +29,13 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} Mo`;
 }
 
+function makeFilename(clip: ExportedVideo): string {
+  return `cyber-mk-${new Date(clip.createdAt)
+    .toISOString()
+    .slice(0, 19)
+    .replace(/[:T]/g, '-')}.${clip.extension}`;
+}
+
 export const ExportsArchive: React.FC<ExportsArchiveProps> = ({
   exportsList,
   onDeleteExport,
@@ -40,21 +47,55 @@ export const ExportsArchive: React.FC<ExportsArchiveProps> = ({
   const handleDownload = (clip: ExportedVideo) => {
     const a = document.createElement('a');
     a.href = clip.blobUrl;
-    a.download = `cyber-mk-${new Date(clip.createdAt)
-      .toISOString()
-      .slice(0, 19)
-      .replace(/[:T]/g, '-')}.${clip.extension}`;
+    a.download = makeFilename(clip);
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
   };
+
+  const handleShare = async (clip: ExportedVideo) => {
+    if (typeof navigator === 'undefined' || typeof navigator.share !== 'function') {
+      handleDownload(clip);
+      return;
+    }
+    try {
+      const file = new File([clip.blob], makeFilename(clip), {
+        type: clip.extension === 'mp4' ? 'video/mp4' : clip.mimeType,
+      });
+      if (navigator.canShare && navigator.canShare({ files: [file] })) {
+        await navigator.share({
+          files: [file],
+          title: clip.title,
+        });
+        return;
+      }
+    } catch {
+      // Fall back to direct download if share is dismissed or unsupported
+    }
+    handleDownload(clip);
+  };
+
+  const handleLoadedMetadata = (e: React.SyntheticEvent<HTMLVideoElement>) => {
+    const v = e.currentTarget;
+    if (v.duration === Infinity || Number.isNaN(v.duration)) {
+      v.currentTime = 1e10;
+      const restoreZero = () => {
+        v.removeEventListener('timeupdate', restoreZero);
+        v.currentTime = 0;
+      };
+      v.addEventListener('timeupdate', restoreZero);
+    }
+  };
+
+  const canShareFiles =
+    typeof navigator !== 'undefined' && typeof navigator.share === 'function';
 
   return (
     <section className="space-y-6" aria-labelledby="exports-heading">
       <div className="flex flex-col gap-4 border-b border-white/15 pb-5 sm:flex-row sm:items-end sm:justify-between">
         <div>
           <p className="font-mono text-xs font-bold text-neutral-400">
-            Étape 03 · Lecture 16:9 &amp; Téléchargement vidéo
+            Étape 03 · Lecture 16:9 &amp; Export MP4 compatible Instagram
           </p>
           <h1
             id="exports-heading"
@@ -80,7 +121,7 @@ export const ExportsArchive: React.FC<ExportsArchiveProps> = ({
             Aucune vidéo transformée pour l&apos;instant
           </h2>
           <p className="mt-2 max-w-md text-sm font-bold text-neutral-400">
-            Importez une vidéo de votre galerie dans le Studio TV puis cliquez sur « Transformer &amp; Exporter » pour obtenir votre vidéo 16:9 avec l&apos;intro masque hacker.
+            Importez une vidéo de votre galerie dans le Studio TV puis cliquez sur « Transformer &amp; Exporter » pour obtenir votre vidéo MP4 16:9 avec l&apos;intro masque hacker.
           </p>
           <button
             type="button"
@@ -97,14 +138,15 @@ export const ExportsArchive: React.FC<ExportsArchiveProps> = ({
               <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-white/15 pb-2.5 font-mono text-xs font-bold text-neutral-300">
                 <span className="text-white">{activeClip.title}</span>
                 <span className="tabular-nums">
-                  {formatTimecode(activeClip.durationSeconds)} · {activeClip.width}×
-                  {activeClip.height} · {formatBytes(activeClip.sizeBytes)}
+                  {activeClip.extension.toUpperCase()} · {formatTimecode(activeClip.durationSeconds)} ·{' '}
+                  {activeClip.width}×{activeClip.height} · {formatBytes(activeClip.sizeBytes)}
                 </span>
               </div>
 
               <video
                 key={activeClip.id}
                 src={activeClip.blobUrl}
+                onLoadedMetadata={handleLoadedMetadata}
                 controls
                 playsInline
                 preload="auto"
@@ -126,14 +168,27 @@ export const ExportsArchive: React.FC<ExportsArchiveProps> = ({
                   </span>
                 </div>
 
-                <button
-                  type="button"
-                  onClick={() => handleDownload(activeClip)}
-                  className="inline-flex min-h-[44px] cursor-pointer items-center gap-2 whitespace-nowrap bg-white px-5 py-2.5 font-display text-xs font-black uppercase tracking-wider text-black transition-colors hover:bg-neutral-200"
-                >
-                  <Download className="h-4 w-4 stroke-[2.5]" aria-hidden="true" />
-                  <span>Télécharger la vidéo</span>
-                </button>
+                <div className="flex flex-wrap items-center gap-2">
+                  {canShareFiles && (
+                    <button
+                      type="button"
+                      onClick={() => handleShare(activeClip)}
+                      className="inline-flex min-h-[44px] cursor-pointer items-center gap-2 whitespace-nowrap border border-white/35 bg-black px-4 py-2.5 font-display text-xs font-black uppercase tracking-wider text-white transition-colors hover:border-white"
+                    >
+                      <Share2 className="h-4 w-4" aria-hidden="true" />
+                      <span>Partager</span>
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() => handleDownload(activeClip)}
+                    className="inline-flex min-h-[44px] cursor-pointer items-center gap-2 whitespace-nowrap bg-white px-5 py-2.5 font-display text-xs font-black uppercase tracking-wider text-black transition-colors hover:bg-neutral-200"
+                  >
+                    <Download className="h-4 w-4 stroke-[2.5]" aria-hidden="true" />
+                    <span>Télécharger ({activeClip.extension.toUpperCase()})</span>
+                  </button>
+                </div>
               </div>
             </div>
           )}
