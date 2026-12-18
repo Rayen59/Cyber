@@ -1,9 +1,9 @@
-import React from 'react';
+import React, { useRef } from 'react';
 import {
+  Camera,
   Eye,
   EyeOff,
-  Mic,
-  MicOff,
+  Film,
   MonitorPlay,
   Pause,
   PictureInPicture2,
@@ -16,9 +16,13 @@ import {
 import { BroadcastConfig, GuardEvent, ShieldStyle } from '../types/broadcast';
 import { formatTimecode } from '../utils/canvasCompositor';
 
+export type CaptureMode = 'screen' | 'camera' | 'file' | 'standby';
+
 interface BroadcastMonitorProps {
   canvasRef: React.RefObject<HTMLCanvasElement | null>;
   isLive: boolean;
+  captureMode: CaptureMode;
+  supportsScreenShare: boolean;
   isRecording: boolean;
   isPaused: boolean;
   isShieldActive: boolean;
@@ -30,6 +34,8 @@ interface BroadcastMonitorProps {
   guardEvents: GuardEvent[];
   captureError: string | null;
   onStartShare: () => void;
+  onStartCamera: () => void;
+  onStartVideoFile: (file: File) => void;
   onStopShare: () => void;
   onTogglePause: () => void;
   onToggleShield: () => void;
@@ -59,6 +65,8 @@ const SHIELD_STYLES: { id: ShieldStyle; label: string; desc: string }[] = [
 export const BroadcastMonitor: React.FC<BroadcastMonitorProps> = ({
   canvasRef,
   isLive,
+  captureMode,
+  supportsScreenShare,
   isRecording,
   isPaused,
   isShieldActive,
@@ -70,6 +78,8 @@ export const BroadcastMonitor: React.FC<BroadcastMonitorProps> = ({
   guardEvents,
   captureError,
   onStartShare,
+  onStartCamera,
+  onStartVideoFile,
   onStopShare,
   onTogglePause,
   onToggleShield,
@@ -77,10 +87,27 @@ export const BroadcastMonitor: React.FC<BroadcastMonitorProps> = ({
   onUpdateConfig,
   onEditApps,
 }) => {
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const isPortrait = resolution.height > resolution.width;
+
+  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (file) {
+      onStartVideoFile(file);
+    }
+    e.target.value = '';
+  };
 
   return (
     <section className="space-y-6" aria-labelledby="monitor-heading">
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept="video/*"
+        onChange={handleFileChange}
+        className="hidden"
+      />
+
       {/* Header row outside TV frame */}
       <div className="flex flex-col gap-4 border-b border-white/15 pb-5 sm:flex-row sm:items-end sm:justify-between">
         <div>
@@ -117,6 +144,14 @@ export const BroadcastMonitor: React.FC<BroadcastMonitorProps> = ({
         </div>
       </div>
 
+      {!supportsScreenShare && !isLive && (
+        <div className="border border-white/30 bg-[#0B0B0B] p-4 font-mono text-xs font-bold text-neutral-200">
+          Votre navigateur mobile ne permet pas le partage d&apos;écran web natif (limitation d&apos;Android Chrome). Utilisez{' '}
+          <span className="text-white underline">Caméra en direct</span> ou{' '}
+          <span className="text-white underline">Importer vidéo d&apos;écran</span> ci-dessous pour diffuser et enregistrer sur CYBER.MK, ou ouvrez le site sur PC (Chrome / Edge).
+        </div>
+      )}
+
       {captureError && (
         <div
           role="alert"
@@ -147,7 +182,11 @@ export const BroadcastMonitor: React.FC<BroadcastMonitorProps> = ({
                       ? 'BOUCLIER ACTIF'
                       : isPaused
                         ? 'PAUSE'
-                        : 'EN DIRECT'
+                        : captureMode === 'camera'
+                          ? 'CAMÉRA EN DIRECT'
+                          : captureMode === 'file'
+                            ? 'VIDÉO EN DIFFUSION'
+                            : 'EN DIRECT'
                     : 'VEILLE'}
                 </span>
               </div>
@@ -168,7 +207,7 @@ export const BroadcastMonitor: React.FC<BroadcastMonitorProps> = ({
               <canvas
                 ref={canvasRef}
                 className={`block bg-black object-contain ${
-                  isPortrait ? 'max-h-[70vh] w-auto' : 'aspect-video w-full'
+                  isPortrait ? 'max-h-[70vh] w-auto max-w-full' : 'aspect-video w-full'
                 }`}
               />
             </div>
@@ -176,11 +215,11 @@ export const BroadcastMonitor: React.FC<BroadcastMonitorProps> = ({
             {/* External Bottom Bezel Hardware Strip */}
             <div className="mt-3 flex flex-wrap items-center justify-between gap-3 border-t border-white/15 pt-3">
               <div className="min-w-0 flex-1 font-mono text-xs font-bold text-neutral-400">
-                <span className="truncate block">
+                <span className="block truncate">
                   {isLive
                     ? activeTrackLabel
-                      ? `Source capturée : ${activeTrackLabel}`
-                      : 'Source capturée : Écran en direct'
+                      ? `Source : ${activeTrackLabel}`
+                      : 'Source active en direct'
                     : 'Aucune capture active · Écran 100 % dégagé au centre'}
                 </span>
                 {isLive && isShieldActive && shieldReason && (
@@ -190,14 +229,32 @@ export const BroadcastMonitor: React.FC<BroadcastMonitorProps> = ({
 
               <div className="flex flex-wrap items-center gap-2">
                 {!isLive ? (
-                  <button
-                    type="button"
-                    onClick={onStartShare}
-                    className="inline-flex min-h-[44px] cursor-pointer items-center gap-2 whitespace-nowrap bg-white px-5 py-2 font-display text-xs font-black uppercase tracking-wider text-black transition-colors hover:bg-neutral-200"
-                  >
-                    <MonitorPlay className="h-4 w-4" aria-hidden="true" />
-                    <span>Démarrer le partage</span>
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      onClick={onStartShare}
+                      className="inline-flex min-h-[44px] cursor-pointer items-center gap-2 whitespace-nowrap bg-white px-4 py-2 font-display text-xs font-black uppercase tracking-wider text-black transition-colors hover:bg-neutral-200"
+                    >
+                      <MonitorPlay className="h-4 w-4" aria-hidden="true" />
+                      <span>Partager l&apos;écran</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={onStartCamera}
+                      className="inline-flex min-h-[44px] cursor-pointer items-center gap-2 whitespace-nowrap border border-white/30 bg-black px-4 py-2 font-display text-xs font-black uppercase tracking-wider text-white transition-colors hover:border-white"
+                    >
+                      <Camera className="h-4 w-4" aria-hidden="true" />
+                      <span>Caméra</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => fileInputRef.current?.click()}
+                      className="inline-flex min-h-[44px] cursor-pointer items-center gap-2 whitespace-nowrap border border-white/30 bg-black px-4 py-2 font-display text-xs font-black uppercase tracking-wider text-white transition-colors hover:border-white"
+                    >
+                      <Film className="h-4 w-4" aria-hidden="true" />
+                      <span>Importer vidéo</span>
+                    </button>
+                  </>
                 ) : (
                   <>
                     <button
@@ -368,11 +425,7 @@ export const BroadcastMonitor: React.FC<BroadcastMonitorProps> = ({
               className="flex min-h-[48px] w-full cursor-pointer items-center justify-between border border-white/15 bg-black px-4 py-2.5 text-left transition-colors hover:border-white/50 disabled:cursor-not-allowed disabled:opacity-50"
             >
               <span className="flex items-center gap-2.5 text-xs font-bold text-white">
-                {config.includeMicAudio ? (
-                  <Mic className="h-4 w-4" aria-hidden="true" />
-                ) : (
-                  <MicOff className="h-4 w-4 text-neutral-500" aria-hidden="true" />
-                )}
+                <span className="font-mono text-xs font-bold">{config.includeMicAudio ? 'MIC ON' : 'MIC OFF'}</span>
                 <span>Enregistrer le microphone</span>
               </span>
               <span className="font-mono text-xs font-bold text-white">

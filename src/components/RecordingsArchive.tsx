@@ -95,6 +95,7 @@ export const RecordingsArchive: React.FC<RecordingsArchiveProps> = ({
                 src={activeClip.blobUrl}
                 controls
                 playsInline
+                preload="auto"
                 className="max-h-[65vh] w-full bg-black object-contain"
               />
 

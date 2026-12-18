@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { AppWindow, Check, Film, MonitorPlay, Tv, X } from 'lucide-react';
 import { AppSelectorPanel } from './components/AppSelectorPanel';
-import { BroadcastMonitor } from './components/BroadcastMonitor';
+import { BroadcastMonitor, CaptureMode } from './components/BroadcastMonitor';
 import { RecordingsArchive } from './components/RecordingsArchive';
 import { ActiveSection, TopBar } from './components/TopBar';
 import {
@@ -104,23 +104,54 @@ const GENERIC_SCREEN_LABELS = [
   'browser',
 ];
 
-function pickSupportedRecorderMime(): { mimeType: string; extension: string } {
-  const candidates = [
-    { mimeType: 'video/mp4;codecs=avc1,mp4a.40.2', extension: 'mp4' },
-    { mimeType: 'video/mp4', extension: 'mp4' },
-    { mimeType: 'video/webm;codecs=vp9,opus', extension: 'webm' },
-    { mimeType: 'video/webm;codecs=vp8,opus', extension: 'webm' },
-    { mimeType: 'video/webm', extension: 'webm' },
-  ];
+function pickSupportedRecorderMime(hasAudio: boolean): { mimeType: string; extension: string } {
   if (typeof MediaRecorder === 'undefined') {
     return { mimeType: '', extension: 'webm' };
   }
+  const candidates = hasAudio
+    ? [
+        { mimeType: 'video/webm;codecs=vp8,opus', extension: 'webm' },
+        { mimeType: 'video/webm;codecs=vp9,opus', extension: 'webm' },
+        { mimeType: 'video/webm', extension: 'webm' },
+        { mimeType: 'video/mp4', extension: 'mp4' },
+      ]
+    : [
+        { mimeType: 'video/webm;codecs=vp8', extension: 'webm' },
+        { mimeType: 'video/webm;codecs=vp9', extension: 'webm' },
+        { mimeType: 'video/webm', extension: 'webm' },
+        { mimeType: 'video/mp4;codecs=avc1', extension: 'mp4' },
+        { mimeType: 'video/mp4', extension: 'mp4' },
+      ];
+
   for (const c of candidates) {
     if (MediaRecorder.isTypeSupported(c.mimeType)) {
       return c;
     }
   }
   return { mimeType: '', extension: 'webm' };
+}
+
+function alignDimension16(value: number, min = 480): number {
+  return Math.max(min, Math.round(value / 16) * 16);
+}
+
+function waitForVideoMetadata(videoEl: HTMLVideoElement, timeoutMs = 1800): Promise<void> {
+  if (videoEl.readyState >= 1 && videoEl.videoWidth > 0 && videoEl.videoHeight > 0) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      videoEl.removeEventListener('loadedmetadata', finish);
+      videoEl.removeEventListener('loadeddata', finish);
+      resolve();
+    };
+    videoEl.addEventListener('loadedmetadata', finish);
+    videoEl.addEventListener('loadeddata', finish);
+    window.setTimeout(finish, timeoutMs);
+  });
 }
 
 function isGenericScreenLabel(label: string): boolean {
@@ -162,6 +193,7 @@ export default function App() {
   const [hasConfirmedAppsInSession, setHasConfirmedAppsInSession] = useState(false);
 
   const [isLive, setIsLive] = useState(false);
+  const [captureMode, setCaptureMode] = useState<CaptureMode>('standby');
   const [isRecording, setIsRecording] = useState(false);
   const [isPaused, setIsPaused] = useState(false);
   const [manualShield, setManualShield] = useState(false);
@@ -176,12 +208,17 @@ export default function App() {
   const [guardEvents, setGuardEvents] = useState<GuardEvent[]>([]);
   const [recordings, setRecordings] = useState<RecordingClip[]>([]);
 
+  const supportsScreenShare =
+    typeof navigator !== 'undefined' &&
+    Boolean(navigator.mediaDevices && typeof navigator.mediaDevices.getDisplayMedia === 'function');
+
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const sourceVideoRef = useRef<HTMLVideoElement | null>(null);
   const pipVideoRef = useRef<HTMLVideoElement | null>(null);
 
   const displayStreamRef = useRef<MediaStream | null>(null);
   const micStreamRef = useRef<MediaStream | null>(null);
+  const fileObjectUrlRef = useRef<string | null>(null);
   const audioContextRef = useRef<AudioContext | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const recordedChunksRef = useRef<Blob[]>([]);
@@ -283,12 +320,14 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [isLive, isPaused]);
 
-  // Continuous 30fps compositor loop (uses rAF when active + interval fallback when backgrounded)
+  // Continuous 30fps compositor loop — never resizes canvas mid-recording
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    canvas.width = resolution.width;
-    canvas.height = resolution.height;
+    if (!isLiveRef.current && (canvas.width !== resolution.width || canvas.height !== resolution.height)) {
+      canvas.width = resolution.width;
+      canvas.height = resolution.height;
+    }
     const ctx = canvas.getContext('2d', { alpha: false });
     if (!ctx) return;
 
@@ -369,7 +408,7 @@ export default function App() {
 
   // Auto-Shield: Check captured track label against authorized app list
   useEffect(() => {
-    if (!isLive || !config.autoShieldOnWindowMismatch) {
+    if (!isLive || captureMode !== 'screen' || !config.autoShieldOnWindowMismatch) {
       setAutoShieldReason((prev) =>
         prev.includes('NON AUTORISÉ') ? '' : prev
       );
@@ -410,7 +449,7 @@ export default function App() {
     checkTrackLabel();
     const interval = window.setInterval(checkTrackLabel, 700);
     return () => window.clearInterval(interval);
-  }, [isLive, config.autoShieldOnWindowMismatch, apps]);
+  }, [isLive, captureMode, config.autoShieldOnWindowMismatch, apps]);
 
   // Keyboard shortcut: Spacebar to toggle Privacy Shield while on Monitor
   useEffect(() => {
@@ -436,6 +475,11 @@ export default function App() {
   const stopBroadcast = useCallback(() => {
     const recorder = mediaRecorderRef.current;
     if (recorder && recorder.state !== 'inactive') {
+      try {
+        recorder.requestData();
+      } catch {
+        // Ignore if unsupported
+      }
       recorder.stop();
     } else {
       setIsRecording(false);
@@ -454,13 +498,21 @@ export default function App() {
       audioContextRef.current = null;
     }
     if (sourceVideoRef.current) {
+      sourceVideoRef.current.pause();
       sourceVideoRef.current.srcObject = null;
+      sourceVideoRef.current.removeAttribute('src');
+      sourceVideoRef.current.load();
+    }
+    if (fileObjectUrlRef.current) {
+      URL.revokeObjectURL(fileObjectUrlRef.current);
+      fileObjectUrlRef.current = null;
     }
     if (document.pictureInPictureElement) {
       document.exitPictureInPicture().catch(() => {});
     }
 
     setIsLive(false);
+    setCaptureMode('standby');
     setIsPaused(false);
     setManualShield(false);
     setAutoShieldReason('');
@@ -468,65 +520,36 @@ export default function App() {
     appendGuardEvent('stopped', 'Fin de la diffusion & sauvegarde vidéo');
   }, [appendGuardEvent]);
 
-  const startScreenShare = useCallback(async () => {
-    setCaptureError(null);
-    setIsPreShareModalOpen(false);
-    setHasConfirmedAppsInSession(true);
-
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
-      setCaptureError(
-        "Le partage d'écran (getDisplayMedia) n'est pas pris en charge par ce navigateur. Utilisez Google Chrome sur Android ou un navigateur PC récent."
-      );
-      setActiveSection('monitor');
-      return;
-    }
-
-    try {
-      let displayStream: MediaStream;
-      try {
-        displayStream = await navigator.mediaDevices.getDisplayMedia({
-          video: {
-            frameRate: { ideal: 30, max: 30 },
-          },
-          audio: true,
-        });
-      } catch {
-        // Fallback when mobile OS denies system audio alongside screen capture
-        displayStream = await navigator.mediaDevices.getDisplayMedia({
-          video: {
-            frameRate: { ideal: 30, max: 30 },
-          },
-          audio: false,
-        });
-      }
-
-      const videoTrack = displayStream.getVideoTracks()[0];
-      if (!videoTrack) {
-        throw new Error('Aucun flux vidéo détecté.');
-      }
-
-      const settings = videoTrack.getSettings();
-      const srcW = settings.width || 1280;
-      const srcH = settings.height || 720;
-      // Normalize resolution (preserve portrait phone or landscape aspect, cap max side at 1280px for smooth mobile recording)
-      const scale = Math.min(1, 1280 / Math.max(srcW, srcH));
-      const targetW = Math.max(480, Math.round((srcW * scale) / 2) * 2);
-      const targetH = Math.max(480, Math.round((srcH * scale) / 2) * 2);
-
-      setResolution({ width: targetW, height: targetH });
-      setActiveTrackLabel(videoTrack.label || '');
-
+  const beginRecordingPipeline = useCallback(
+    async (
+      mode: CaptureMode,
+      label: string,
+      primaryStream: MediaStream | null
+    ) => {
       const videoEl = sourceVideoRef.current;
-      if (videoEl) {
-        videoEl.srcObject = displayStream;
-        await videoEl.play().catch(() => {});
+      const canvas = canvasRef.current;
+      if (!videoEl || !canvas) {
+        throw new Error('Moniteur vidéo introuvable.');
       }
 
-      displayStreamRef.current = displayStream;
+      await waitForVideoMetadata(videoEl);
+
+      const trackSettings = primaryStream?.getVideoTracks()[0]?.getSettings();
+      const rawW = videoEl.videoWidth || trackSettings?.width || 1280;
+      const rawH = videoEl.videoHeight || trackSettings?.height || 720;
+
+      const scale = Math.min(1, 1280 / Math.max(rawW, rawH));
+      const targetW = alignDimension16(rawW * scale);
+      const targetH = alignDimension16(rawH * scale);
+
+      // Set canvas size BEFORE captureStream so MediaRecorder never sees a mid-stream resize
+      canvas.width = targetW;
+      canvas.height = targetH;
+      setResolution({ width: targetW, height: targetH });
 
       // Optional Microphone Audio Capture & Mixing
       let micStream: MediaStream | null = null;
-      if (configRef.current.includeMicAudio && navigator.mediaDevices.getUserMedia) {
+      if (configRef.current.includeMicAudio && navigator.mediaDevices?.getUserMedia) {
         try {
           micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
           micStreamRef.current = micStream;
@@ -535,41 +558,40 @@ export default function App() {
         }
       }
 
-      // Prepare canvas stream + continuous MediaRecorder
-      const canvas = canvasRef.current;
-      if (!canvas) {
-        throw new Error('Moniteur vidéo introuvable.');
-      }
-      canvas.width = targetW;
-      canvas.height = targetH;
-
       const canvasStream = canvas.captureStream(30);
-      const hasDisplayAudio = displayStream.getAudioTracks().length > 0;
+      const hasPrimaryAudio = (primaryStream?.getAudioTracks().length ?? 0) > 0;
       const hasMicAudio = (micStream?.getAudioTracks().length ?? 0) > 0;
+      const hasAudio = hasPrimaryAudio || hasMicAudio;
 
-      if (hasDisplayAudio || hasMicAudio) {
-        const audioCtx = new AudioContext();
-        await audioCtx.resume().catch(() => {});
-        const destination = audioCtx.createMediaStreamDestination();
+      if (hasAudio) {
+        try {
+          const audioCtx = new AudioContext();
+          await audioCtx.resume().catch(() => {});
+          const destination = audioCtx.createMediaStreamDestination();
 
-        if (hasDisplayAudio) {
-          const sysSource = audioCtx.createMediaStreamSource(
-            new MediaStream(displayStream.getAudioTracks())
-          );
-          sysSource.connect(destination);
+          if (hasPrimaryAudio && primaryStream) {
+            const sysSource = audioCtx.createMediaStreamSource(
+              new MediaStream(primaryStream.getAudioTracks())
+            );
+            sysSource.connect(destination);
+          }
+          if (hasMicAudio && micStream) {
+            const micSource = audioCtx.createMediaStreamSource(micStream);
+            micSource.connect(destination);
+          }
+
+          destination.stream.getAudioTracks().forEach((track) => {
+            canvasStream.addTrack(track);
+          });
+          audioContextRef.current = audioCtx;
+        } catch {
+          // Continue video-only if audio mixing is blocked
         }
-        if (hasMicAudio && micStream) {
-          const micSource = audioCtx.createMediaStreamSource(micStream);
-          micSource.connect(destination);
-        }
-
-        destination.stream.getAudioTracks().forEach((track) => {
-          canvasStream.addTrack(track);
-        });
-        audioContextRef.current = audioCtx;
       }
 
-      const { mimeType, extension } = pickSupportedRecorderMime();
+      const { mimeType, extension } = pickSupportedRecorderMime(
+        canvasStream.getAudioTracks().length > 0
+      );
       recordedChunksRef.current = [];
       shieldCountRef.current = 0;
 
@@ -581,14 +603,24 @@ export default function App() {
         appsCount: apps.filter((a) => a.enabled).length,
       };
 
-      const recorderOptions: MediaRecorderOptions = {
-        videoBitsPerSecond: 4_500_000,
-      };
-      if (mimeType) {
-        recorderOptions.mimeType = mimeType;
+      let recorder: MediaRecorder;
+      try {
+        const recorderOptions: MediaRecorderOptions = {
+          videoBitsPerSecond: 3_500_000,
+        };
+        if (mimeType) {
+          recorderOptions.mimeType = mimeType;
+        }
+        recorder = new MediaRecorder(canvasStream, recorderOptions);
+      } catch {
+        // Fallback to browser default codec/bitrate if hardware options throw on Android
+        recorder = new MediaRecorder(canvasStream);
+        recordingMetaRef.current.mimeType = recorder.mimeType || 'video/webm';
+        recordingMetaRef.current.extension = recordingMetaRef.current.mimeType.includes('mp4')
+          ? 'mp4'
+          : 'webm';
       }
 
-      const recorder = new MediaRecorder(canvasStream, recorderOptions);
       recorder.ondataavailable = (evt) => {
         if (evt.data && evt.data.size > 0) {
           recordedChunksRef.current.push(evt.data);
@@ -597,17 +629,19 @@ export default function App() {
 
       recorder.onstop = () => {
         const meta = recordingMetaRef.current;
-        const blob = new Blob(recordedChunksRef.current, { type: meta.mimeType });
+        const blobType = recordedChunksRef.current[0]?.type || meta.mimeType || 'video/webm';
+        const blob = new Blob(recordedChunksRef.current, { type: blobType });
         if (blob.size > 0) {
           const blobUrl = URL.createObjectURL(blob);
+          const ext = blobType.includes('mp4') ? 'mp4' : meta.extension;
           setRecordings((prev) => {
             const clip: RecordingClip = {
               id: `clip-${Date.now()}`,
               title: `CYBER.MK Live #${prev.length + 1}`,
               blobUrl,
               blob,
-              mimeType: meta.mimeType,
-              extension: meta.extension,
+              mimeType: blobType,
+              extension: ext,
               durationSeconds: Math.max(1, elapsedRef.current),
               sizeBytes: blob.size,
               width: meta.width,
@@ -619,6 +653,10 @@ export default function App() {
             return [clip, ...prev];
           });
           setActiveSection('recordings');
+        } else {
+          setCaptureError(
+            "La vidéo enregistrée était vide. Réessayez en laissant tourner la diffusion quelques secondes."
+          );
         }
         setIsRecording(false);
       };
@@ -626,29 +664,148 @@ export default function App() {
       recorder.start(1000);
       mediaRecorderRef.current = recorder;
 
-      // Stop gracefully if user stops share from native phone/OS notification bar
-      videoTrack.addEventListener('ended', () => {
-        stopBroadcast();
-      });
-
       setElapsedSeconds(0);
+      setCaptureMode(mode);
+      setActiveTrackLabel(label);
       setIsLive(true);
       setIsRecording(true);
       setIsPaused(false);
       setActiveSection('monitor');
       appendGuardEvent(
         'started',
-        `Direct lancé · ${apps.filter((a) => a.enabled).length} app(s) autorisée(s)`
+        `Direct lancé (${mode === 'camera' ? 'Caméra' : mode === 'file' ? 'Vidéo locale' : 'Écran'})`
       );
+    },
+    [apps, appendGuardEvent]
+  );
+
+  const startScreenShare = useCallback(async () => {
+    setCaptureError(null);
+    setIsPreShareModalOpen(false);
+    setHasConfirmedAppsInSession(true);
+
+    if (!navigator.mediaDevices || typeof navigator.mediaDevices.getDisplayMedia !== 'function') {
+      setCaptureError(
+        "Le partage d'écran web n'est pas disponible sur ce navigateur mobile. Utilisez le bouton « Caméra » ou « Importer vidéo » juste en dessous pour diffuser et enregistrer avec CYBER.MK."
+      );
+      setActiveSection('monitor');
+      return;
+    }
+
+    try {
+      let displayStream: MediaStream;
+      try {
+        displayStream = await navigator.mediaDevices.getDisplayMedia({
+          video: true,
+          audio: true,
+        });
+      } catch {
+        displayStream = await navigator.mediaDevices.getDisplayMedia({
+          video: true,
+          audio: false,
+        });
+      }
+
+      const videoTrack = displayStream.getVideoTracks()[0];
+      if (!videoTrack) {
+        throw new Error('Aucun flux vidéo détecté.');
+      }
+
+      const videoEl = sourceVideoRef.current;
+      if (videoEl) {
+        videoEl.srcObject = displayStream;
+        await videoEl.play().catch(() => {});
+      }
+
+      displayStreamRef.current = displayStream;
+      videoTrack.addEventListener('ended', () => {
+        stopBroadcast();
+      });
+
+      await beginRecordingPipeline('screen', videoTrack.label || 'Écran partagé', displayStream);
     } catch (err) {
+      const name = err instanceof Error ? err.name : '';
       const msg =
-        err instanceof Error && err.name === 'NotAllowedError'
+        name === 'NotAllowedError'
           ? "Autorisation de partage d'écran refusée ou annulée."
-          : "Impossible de démarrer le partage d'écran. Vérifiez les permissions de votre appareil.";
+          : "Le partage d'écran a été bloqué par l'appareil ou le navigateur. Essayez « Caméra » ou « Importer vidéo » ci-dessous.";
       setCaptureError(msg);
       setActiveSection('monitor');
     }
-  }, [apps, appendGuardEvent, stopBroadcast]);
+  }, [beginRecordingPipeline, stopBroadcast]);
+
+  const startCameraCapture = useCallback(async () => {
+    setCaptureError(null);
+    setIsPreShareModalOpen(false);
+    setHasConfirmedAppsInSession(true);
+
+    if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
+      setCaptureError("L'accès à la caméra n'est pas disponible sur ce navigateur.");
+      return;
+    }
+
+    try {
+      const camStream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: { ideal: 'environment' } },
+        audio: configRef.current.includeMicAudio,
+      });
+
+      const videoTrack = camStream.getVideoTracks()[0];
+      if (!videoTrack) {
+        throw new Error('Aucune piste caméra.');
+      }
+
+      const videoEl = sourceVideoRef.current;
+      if (videoEl) {
+        videoEl.srcObject = camStream;
+        await videoEl.play().catch(() => {});
+      }
+
+      displayStreamRef.current = camStream;
+      videoTrack.addEventListener('ended', () => {
+        stopBroadcast();
+      });
+
+      await beginRecordingPipeline('camera', videoTrack.label || 'Caméra en direct', camStream);
+    } catch {
+      setCaptureError(
+        "Impossible d'ouvrir la caméra. Vérifiez l'autorisation caméra dans les paramètres du navigateur."
+      );
+    }
+  }, [beginRecordingPipeline, stopBroadcast]);
+
+  const startVideoFileBroadcast = useCallback(
+    async (file: File) => {
+      setCaptureError(null);
+      setIsPreShareModalOpen(false);
+      setHasConfirmedAppsInSession(true);
+
+      const videoEl = sourceVideoRef.current;
+      if (!videoEl) return;
+
+      try {
+        if (fileObjectUrlRef.current) {
+          URL.revokeObjectURL(fileObjectUrlRef.current);
+        }
+        const url = URL.createObjectURL(file);
+        fileObjectUrlRef.current = url;
+
+        videoEl.srcObject = null;
+        videoEl.src = url;
+        videoEl.loop = false;
+        await videoEl.play();
+
+        videoEl.onended = () => {
+          stopBroadcast();
+        };
+
+        await beginRecordingPipeline('file', file.name, null);
+      } catch {
+        setCaptureError("Impossible de lire ce fichier vidéo sur votre appareil.");
+      }
+    },
+    [beginRecordingPipeline, stopBroadcast]
+  );
 
   const handlePrimaryShareClick = () => {
     if (isLive) {
@@ -747,9 +904,21 @@ export default function App() {
 
   return (
     <div className="min-h-dvh bg-[#050505] pb-20 text-white md:pb-12">
-      {/* Hidden video sinks for display capture & Picture-in-Picture */}
-      <video ref={sourceVideoRef} muted playsInline className="hidden" />
-      <video ref={pipVideoRef} muted playsInline className="hidden" />
+      {/* Offscreen active video elements (must NOT use display:none so mobile browsers decode frames) */}
+      <video
+        ref={sourceVideoRef}
+        muted
+        playsInline
+        autoPlay
+        className="pointer-events-none fixed left-0 top-0 -z-50 h-px w-px opacity-[0.001]"
+      />
+      <video
+        ref={pipVideoRef}
+        muted
+        playsInline
+        autoPlay
+        className="pointer-events-none fixed left-0 top-0 -z-50 h-px w-px opacity-[0.001]"
+      />
 
       <TopBar
         activeSection={activeSection}
@@ -775,10 +944,20 @@ export default function App() {
           />
         )}
 
-        {activeSection === 'monitor' && (
+        {/* Keep BroadcastMonitor mounted across tab switches so canvas captureStream never breaks */}
+        <div
+          className={
+            activeSection === 'monitor'
+              ? 'block'
+              : 'pointer-events-none fixed left-0 top-0 -z-50 h-px w-px overflow-hidden opacity-[0.001]'
+          }
+          aria-hidden={activeSection !== 'monitor'}
+        >
           <BroadcastMonitor
             canvasRef={canvasRef}
             isLive={isLive}
+            captureMode={captureMode}
+            supportsScreenShare={supportsScreenShare}
             isRecording={isRecording}
             isPaused={isPaused}
             isShieldActive={isShieldActive}
@@ -790,6 +969,8 @@ export default function App() {
             guardEvents={guardEvents}
             captureError={captureError}
             onStartShare={handlePrimaryShareClick}
+            onStartCamera={startCameraCapture}
+            onStartVideoFile={startVideoFileBroadcast}
             onStopShare={stopBroadcast}
             onTogglePause={handleTogglePause}
             onToggleShield={handleToggleShield}
@@ -797,7 +978,7 @@ export default function App() {
             onUpdateConfig={(patch) => setConfig((prev) => ({ ...prev, ...patch }))}
             onEditApps={() => setActiveSection('apps')}
           />
-        )}
+        </div>
 
         {activeSection === 'recordings' && (
           <RecordingsArchive
@@ -808,7 +989,7 @@ export default function App() {
         )}
       </main>
 
-      {/* Mobile Bottom Navigation Bar (keeps aggregate mobile sticky chrome <= 15%) */}
+      {/* Mobile Bottom Navigation Bar */}
       <nav
         aria-label="Navigation mobile"
         className="fixed bottom-0 left-0 right-0 z-30 grid h-14 grid-cols-3 border-t border-white/20 bg-[#050505]/95 backdrop-blur-md md:hidden"
@@ -917,14 +1098,24 @@ export default function App() {
                 Ajouter d&apos;autres apps
               </button>
 
-              <button
-                type="button"
-                onClick={startScreenShare}
-                className="inline-flex min-h-[48px] cursor-pointer items-center justify-center gap-2 bg-white px-5 py-2.5 font-display text-xs font-black uppercase tracking-wider text-black transition-colors hover:bg-neutral-200"
-              >
-                <MonitorPlay className="h-4 w-4" aria-hidden="true" />
-                <span>Confirmer et partager l&apos;écran</span>
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={startCameraCapture}
+                  className="inline-flex min-h-[48px] cursor-pointer items-center justify-center gap-2 border border-white/30 bg-black px-4 py-2.5 font-display text-xs font-black uppercase tracking-wider text-white transition-colors hover:border-white"
+                >
+                  <span>Caméra live</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={startScreenShare}
+                  className="inline-flex min-h-[48px] cursor-pointer items-center justify-center gap-2 bg-white px-5 py-2.5 font-display text-xs font-black uppercase tracking-wider text-black transition-colors hover:bg-neutral-200"
+                >
+                  <MonitorPlay className="h-4 w-4" aria-hidden="true" />
+                  <span>Partager l&apos;écran</span>
+                </button>
+              </div>
             </div>
           </div>
         </div>
